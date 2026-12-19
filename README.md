@@ -51,6 +51,9 @@ project files and reports every dangling reference in seconds.
 | `.connect(_on_...)` / `Callable(self, "...")` target defined in no script in the chain | warning |
 | With `--duplicates`: files with identical content | warning |
 | With `--node-paths`: `$Node` / `get_node("...")` paths missing from every scene attaching the script | warning |
+| Writing to `res://` (`FileAccess.open(..., WRITE)`, `ResourceSaver.save(..., "res://…")`) — read-only in exported games; `@tool` scripts exempt | error |
+| Non-empty password/key stored in `export_presets.cfg` / `project.godot` (value never printed) | error |
+| `OS.has_feature("...")` tag that is neither built-in nor defined in any preset's `custom_features` | warning |
 
 `res://addons` is skipped by default (third-party code); pass
 `--include-addons` to scan it too. References from `project.godot` into
@@ -145,7 +148,7 @@ Adopting it on a project with existing findings? Record them once with
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 93 tests, stdlib only
+python3 -m unittest discover -s tests   # 96 tests, stdlib only
 python3 godot_project_doctor.py example-project
 ```
 

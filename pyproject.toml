@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "godot-project-doctor"
-version = "1.3.0"
+version = "1.4.0"
 description = "Catch broken res:// references, stale UIDs, undefined input actions and cross-OS filename hazards in a Godot 4 project before export, without running the engine."
 readme = "README.md"
 license = { text = "MIT" }

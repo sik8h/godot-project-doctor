@@ -47,6 +47,9 @@ CI에 바로 넣을 수 있는 종료 코드를 반환합니다.
 - 상속 사슬 어디에도 정의 없는 `.connect(_on_...)`·`Callable(self, "...")` 대상 (경고)
 - `--duplicates` 사용 시: 내용이 똑같은 파일 (경고)
 - `--node-paths` 사용 시: 스크립트가 붙은 어떤 씬에도 없는 `$Node`·`get_node("...")` 경로 (경고)
+- `res://`에 쓰기(`FileAccess.open(..., WRITE)`, `ResourceSaver.save(..., "res://…")`) — 내보낸 게임에서는 읽기 전용, `@tool` 스크립트 제외 (오류)
+- `export_presets.cfg`·`project.godot`에 저장된 비어 있지 않은 비밀번호·키(값은 출력하지 않음) (오류)
+- 내장 태그도 아니고 어떤 프리셋의 `custom_features`에도 없는 `OS.has_feature("...")` 태그 (경고)
 
 `res://addons`는 기본으로 건너뜁니다(`--include-addons`로 포함 가능).
 단, `project.godot`에서 addons를 가리키는 참조와 addons가 선언한 UID는
@@ -114,7 +117,7 @@ pre-commit 훅으로도 쓸 수 있습니다.
 ## 개발
 
 ```bash
-python3 -m unittest discover -s tests   # 테스트 93개, 표준 라이브러리만
+python3 -m unittest discover -s tests   # 테스트 96개, 표준 라이브러리만
 python3 godot_project_doctor.py example-project
 ```
 

@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.4.0 — 2026-12-19 (local; not yet uploaded)
 
 - Unreadable files now produce an `unreadable-file` warning instead
   of crashing (found by a robustness audit; 93 tests)
+- New checks: `res-write` (error), `secret-in-config` (error, value
+  never printed), `undefined-feature-tag` (warning)
 - Faster on large projects: one directory walk per scan instead of
   repeated traversals (validation project CPU time roughly halved,
   about 9s to 5s)

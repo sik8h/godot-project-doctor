@@ -52,6 +52,9 @@ Godot 4 プロジェクトの壊れた `res://` 参照を、エンジンを実�
 | 継承チェーンのどのスクリプトにも定義されていない `.connect(_on_...)`／`Callable(self, "...")` の対象 | 警告 |
 | `--duplicates` 使用時：内容が同一のファイル | 警告 |
 | `--node-paths` 使用時：スクリプトが付いたどのシーンにも無い `$Node`／`get_node("...")` パス | 警告 |
+| `res://` への書き込み（`FileAccess.open(..., WRITE)`、`ResourceSaver.save(..., "res://…")`）— エクスポート後は読み取り専用、`@tool` は除外 | エラー |
+| `export_presets.cfg`／`project.godot` に保存された空でないパスワード・キー（値は表示しない） | エラー |
+| 組み込みでもどのプリセットの `custom_features` にも無い `OS.has_feature("...")` タグ | 警告 |
 
 `res://addons` はデフォルトでスキップされます（サードパーティ製コードのため）。
 `--include-addons` を渡すとスキャン対象に含められます。
@@ -115,7 +118,7 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 ## 開発
 
 ```bash
-python3 -m unittest discover -s tests   # テスト93件、標準ライブラリのみ
+python3 -m unittest discover -s tests   # テスト96件、標準ライブラリのみ
 python3 godot_project_doctor.py example-project
 ```
 

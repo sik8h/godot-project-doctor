@@ -100,7 +100,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 SKIP_DIRS = {".godot", ".git", "__pycache__"}
 RES_RE = re.compile(r'res://[^"\'\s\)\]]+')
@@ -233,6 +233,23 @@ ANIM_KEY_RE = re.compile(r'"([^"]+)"\s*:')
 SPRITE_FRAME_NAME_RE = re.compile(r'"name"\s*:\s*&"([^"]+)"')
 ANIM_PLAY_RE = re.compile(
     r"\.(?:play|play_backwards|queue)\s*\(\s*([\"'])([^\"']+)\1(?!\s*\+)")
+RES_WRITE_RE = re.compile(
+    r"(?:FileAccess\.open\s*\(\s*([\"'])(res://[^\"']+)\1\s*,\s*"
+    r"(?:FileAccess\.)?(?:WRITE|WRITE_READ|READ_WRITE)\b"
+    r"|ResourceSaver\.save\s*\((?:[^,()]|\([^()]*\))+,\s*"
+    r"([\"'])(res://[^\"']+)\3)")
+FEATURE_TAG_RE = re.compile(
+    r"OS\.has_feature\s*\(\s*([\"'])([^\"']+)\1\s*\)")
+BUILTIN_FEATURE_TAGS = {
+    "windows", "linux", "macos", "android", "ios", "web", "bsd",
+    "editor", "debug", "release", "template", "template_debug",
+    "template_release", "x86_32", "x86_64", "arm32", "arm64",
+    "riscv64", "wasm32", "wasm64", "pc", "mobile", "movie",
+    "dedicated_server", "double", "single", "threads", "nothreads",
+    "etc2", "s3tc", "astc", "bptc", "vulkan", "opengl3", "opengl3_es",
+    "d3d12", "metal", "forward_plus", "mobile_rendering",
+    "gl_compatibility", "64", "32",
+}
 CONFIG_VERSION_RE = re.compile(r"^config_version\s*=\s*(\d+)", re.MULTILINE)
 CONFLICT_MARKER_RE = re.compile(r"^(?:<{7} |>{7} |={7}$)", re.MULTILINE)
 CONNECT_CALLABLE_RE = re.compile(
@@ -309,6 +326,8 @@ class Scan:
         default_factory=list)
     animation_names: set[str] = field(default_factory=set)
     animation_refs: list[tuple[str, str]] = field(default_factory=list)
+    feature_refs: list[tuple[str, str]] = field(default_factory=list)
+    custom_feature_tags: set[str] = field(default_factory=set)
     max_file_size_mb: float | None = None
     connect_refs: list[tuple[str, str]] = field(default_factory=list)
     duplicates: bool = False
@@ -792,6 +811,8 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
 
 
 def check_script_file(scan: Scan, rel: str, text: str) -> None:
+    is_tool_script = any(
+        line.strip() == "@tool" for line in text.splitlines()[:5])
     if scan.orphans:
         scan.script_texts[rel] = text
         for literal in RES_LITERAL_RE.findall(text):
@@ -850,6 +871,17 @@ def check_script_file(scan: Scan, rel: str, text: str) -> None:
         for match in ANIM_PLAY_RE.finditer(code):
             if not inside_string(code, match.start()):
                 scan.animation_refs.append((rel, match.group(2)))
+        for match in FEATURE_TAG_RE.finditer(code):
+            if not inside_string(code, match.start()):
+                scan.feature_refs.append((rel, match.group(2)))
+        if not is_tool_script:
+            for match in RES_WRITE_RE.finditer(code):
+                if inside_string(code, match.start()):
+                    continue
+                target = match.group(2) or match.group(4)
+                scan.add("error", "res-write", rel, target,
+                         "writing to res:// fails in an exported game "
+                         "(read-only); use user:// for saved data")
         signal_match = SIGNAL_DEF_RE.match(code)
         if signal_match:
             scan.script_signals.setdefault(rel, set()).add(
@@ -1045,6 +1077,10 @@ def check_export_presets(scan: Scan) -> None:
                  for p in scan.files(include_addons=True, gdignored=())]
     for section, values in sorted(preset_sections.items()):
         name = unquote(values.get("name", ""))
+        options = cfg.get(section + ".options", {})
+        for tag in unquote(options.get("custom_features", "")).split(","):
+            if tag.strip():
+                scan.custom_feature_tags.add(tag.strip())
         if name:
             names.setdefault(name, []).append(section)
         if f"{section}.options" not in cfg:
@@ -1072,6 +1108,32 @@ def check_export_presets(scan: Scan) -> None:
                      "export_presets.cfg", name,
                      "export preset name used by multiple presets: "
                      + ", ".join(sections))
+
+
+SECRET_KEY_RE = re.compile(r"(password|secret|encryption_key)", re.I)
+
+
+def check_secrets(scan: Scan) -> None:
+    """Non-empty passwords/keys committed in config files. The value
+    itself is never printed."""
+    for filename in ("export_presets.cfg", "project.godot"):
+        path = scan.root / filename
+        if not path.is_file():
+            continue
+        cfg = parse_project_godot(read_text_safe(scan, path, filename))
+        for section, values in cfg.items():
+            for key, raw in values.items():
+                if not SECRET_KEY_RE.search(key):
+                    continue
+                value = unquote(raw).strip()
+                if value:
+                    scan.add(
+                        "error", "secret-in-config", filename,
+                        f"{section}/{key}",
+                        "a non-empty password/key is stored in this "
+                        "file; anyone with the repo can read it. Move "
+                        "it to an environment variable or local-only "
+                        "config and rotate it if it was shared")
 
 
 def check_translation_keys(scan: Scan) -> None:
@@ -1432,6 +1494,14 @@ def check_cross_file(scan: Scan) -> None:
                          "and its base scripts declare no such signal "
                          "(built-in signals are exempt)")
 
+    for rel, tag in scan.feature_refs:
+        if (tag not in BUILTIN_FEATURE_TAGS
+                and tag not in scan.custom_feature_tags):
+            scan.add("warning", "undefined-feature-tag", rel, tag,
+                     "OS.has_feature() tag is not a built-in tag "
+                     "and no export preset defines it in "
+                     "custom_features; check for a typo")
+
     if scan.animation_names:
         reported_anim: set[tuple[str, str]] = set()
         for rel, name in scan.animation_refs:
@@ -1585,6 +1655,7 @@ def diagnose(root: Path, include_addons: bool = False,
     check_gitignore(scan)
     check_plugin_configs(scan)
     check_export_presets(scan)
+    check_secrets(scan)
     check_translation_keys(scan)
     check_cross_file(scan)
     kept: list[Finding] = []

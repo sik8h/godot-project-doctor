@@ -49,6 +49,9 @@
 | `.connect(_on_...)` / `Callable(self, "...")` 的目标在继承链的任何脚本中都没有定义 | 警告 |
 | 使用 `--duplicates` 时：内容完全相同的文件 | 警告 |
 | 使用 `--node-paths` 时：在附加该脚本的任何场景中都不存在的 `$Node` / `get_node("...")` 路径 | 警告 |
+| 写入 `res://`（`FileAccess.open(..., WRITE)`、`ResourceSaver.save(..., "res://…")`）— 导出后只读，`@tool` 脚本除外 | 错误 |
+| `export_presets.cfg` / `project.godot` 中保存的非空密码/密钥（不打印值） | 错误 |
+| 既非内置、也不在任何预设 `custom_features` 中的 `OS.has_feature("...")` 标签 | 警告 |
 
 默认跳过 `res://addons`（第三方代码）；传入 `--include-addons` 可一并扫描。
 `project.godot` 中指向 addons 的引用（自动加载、插件）始终会被检查。
@@ -109,7 +112,7 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 ## 开发
 
 ```bash
-python3 -m unittest discover -s tests   # 93 个测试，仅用标准库
+python3 -m unittest discover -s tests   # 96 个测试，仅用标准库
 python3 godot_project_doctor.py example-project
 ```
 

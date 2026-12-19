@@ -1145,6 +1145,60 @@ class DoctorV13Test(unittest.TestCase):
             self.assertIn("No findings.", buf.getvalue())
 
 
+class DoctorV14Test(unittest.TestCase):
+    def test_res_write_error_and_tool_exempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE, "main.gd":
+                "extends Node\n"
+                "func save_it() -> void:\n"
+                "\tvar f = FileAccess.open(\"res://save.dat\", "
+                "FileAccess.WRITE)\n"
+                "\tResourceSaver.save(Resource.new(), \"res://x.tres\")\n"
+                "\tvar g = FileAccess.open(\"user://save.dat\", "
+                "FileAccess.WRITE)\n"})
+            findings, _ = doctor.diagnose(root)
+            self.assertEqual(
+                [f.reference for f in findings if f.code == "res-write"],
+                ["res://save.dat", "res://x.tres"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE, "main.gd":
+                "@tool\nextends Node\n"
+                "func gen() -> void:\n"
+                "\tResourceSaver.save(Resource.new(), \"res://x.tres\")\n"})
+            findings, _ = doctor.diagnose(root)
+            self.assertNotIn("res-write", [f.code for f in findings])
+
+    def test_secret_in_config_masked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE,
+                "export_presets.cfg":
+                "[preset.0]\nname=\"Android\"\nplatform=\"Android\"\n"
+                "[preset.0.options]\n"
+                "keystore/release_password=\"hunter2\"\n"
+                "keystore/debug_password=\"\"\n"})
+            findings, _ = doctor.diagnose(root)
+            secrets = [f for f in findings if f.code == "secret-in-config"]
+            self.assertEqual(len(secrets), 1)
+            self.assertNotIn("hunter2", secrets[0].message)
+            self.assertNotIn("hunter2", secrets[0].reference)
+
+    def test_undefined_feature_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE, "main.gd":
+                "extends Node\n"
+                "func f() -> void:\n"
+                "\tif OS.has_feature(\"windows\"): pass\n"
+                "\tif OS.has_feature(\"windwos\"): pass\n"
+                "\tif OS.has_feature(\"steam\"): pass\n",
+                "export_presets.cfg":
+                "[preset.0]\nname=\"Win\"\nplatform=\"Windows Desktop\"\n"
+                "[preset.0.options]\ncustom_features=\"steam\"\n"})
+            findings, _ = doctor.diagnose(root)
+            self.assertEqual(
+                [f.reference for f in findings
+                 if f.code == "undefined-feature-tag"], ["windwos"])
+
+
 class DoctorRobustnessTest(unittest.TestCase):
     def test_unreadable_file_warns_instead_of_crashing(self):
         import os

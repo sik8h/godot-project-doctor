@@ -52,6 +52,9 @@ referencia colgante en segundos.
 | Destino de `.connect(_on_...)` / `Callable(self, "...")` no definido en ningún script de la cadena | advertencia |
 | Con `--duplicates`: archivos con contenido idéntico | advertencia |
 | Con `--node-paths`: rutas `$Node` / `get_node("...")` ausentes en toda escena que adjunta el script | advertencia |
+| Escribir en `res://` (`FileAccess.open(..., WRITE)`, `ResourceSaver.save(..., "res://…")`) — solo lectura al exportar; scripts `@tool` exentos | error |
+| Contraseña/clave no vacía guardada en `export_presets.cfg` / `project.godot` (el valor nunca se imprime) | error |
+| Etiqueta `OS.has_feature("...")` que no es integrada ni está en `custom_features` de ningún preset | advertencia |
 
 `res://addons` se omite por defecto (código de terceros); pasa
 `--include-addons` para escanearlo también. Las referencias desde
@@ -120,7 +123,7 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 ## Desarrollo
 
 ```bash
-python3 -m unittest discover -s tests   # 93 pruebas, solo biblioteca estándar
+python3 -m unittest discover -s tests   # 96 pruebas, solo biblioteca estándar
 python3 godot_project_doctor.py example-project
 ```
 
