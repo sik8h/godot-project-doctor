@@ -11,3 +11,10 @@ config/icon="res://icon.svg"
 [autoload]
 
 Save="*res://autoload/save.gd"
+
+[input]
+
+jump={
+"deadzone": 0.5,
+"events": []
+}

@@ -1,0 +1,9 @@
+- id: godot-project-doctor
+  name: godot-project-doctor
+  description: >-
+    Catch broken res:// references, stale UIDs, undefined input
+    actions and other cross-file problems in a Godot 4 project.
+  entry: godot-project-doctor
+  language: python
+  pass_filenames: false
+  always_run: true

@@ -1,0 +1,30 @@
+name: godot-project-doctor
+description: >-
+  Catch broken res:// references, stale UIDs, undefined input actions
+  and other cross-file problems in a Godot 4 project, without running
+  the engine.
+author: sik8h
+branding:
+  icon: check-circle
+  color: blue
+inputs:
+  project:
+    description: Path to the Godot project folder
+    required: false
+    default: "."
+  args:
+    description: >-
+      Extra command-line arguments, for example
+      "--strict --baseline baseline.json"
+    required: false
+    default: "--format github"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.x"
+    - shell: bash
+      run: >-
+        python3 "${{ github.action_path }}/godot_project_doctor.py"
+        "${{ inputs.project }}" ${{ inputs.args }}

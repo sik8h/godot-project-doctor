@@ -69,9 +69,12 @@ class DoctorTest(unittest.TestCase):
     def test_existing_ext_resource_is_clean(self):
         files = {**BASE,
                  "art/hero.png": "fake",
+                 "art/hero.png.import": '[remap]\n\nuid="uid://hero0001"\n'
+                                        'source_file="res://art/hero.png"\n',
                  "main.tscn": (
                      '[gd_scene load_steps=2 format=3 uid="uid://main0001"]\n'
-                     '[ext_resource type="Texture2D" path="res://art/hero.png" id="1"]\n')}
+                     '[ext_resource type="Texture2D" uid="uid://hero0001" '
+                     'path="res://art/hero.png" id="1"]\n')}
         findings, _ = self.run_doctor(files)
         self.assertEqual(findings, [])
 
@@ -163,6 +166,1002 @@ class DoctorTest(unittest.TestCase):
             payload = json.loads(buf.getvalue())
             self.assertEqual(payload["errors"], 0)
             self.assertEqual(payload["findings"], [])
+
+
+class DoctorV02Test(unittest.TestCase):
+    """Checks added in 0.2.0: things the Godot editor does not surface
+    until a scene is opened, the game runs, or the repo is cloned."""
+
+    def run_doctor(self, files, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), files)
+            return doctor.diagnose(root, **kwargs)
+
+    def codes(self, findings):
+        return [f.code for f in findings]
+
+    def test_missing_project_setting_resource(self):
+        files = {**BASE, "project.godot": BASE["project.godot"] + (
+            '\n[internationalization]\n\n'
+            'locale/translations=PackedStringArray("res://i18n/ko.translation")\n'
+            '\n[audio]\n\nbuses/default_bus_layout="res://audio/bus.tres"\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(self.codes(findings).count("missing-project-resource"), 2)
+
+    def test_existing_project_setting_resource_is_clean(self):
+        files = {**BASE, "i18n/ko.translation": "x",
+                 "project.godot": BASE["project.godot"] + (
+                     '\n[internationalization]\n\n'
+                     'locale/translations=PackedStringArray("res://i18n/ko.translation")\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_relative_ext_resource(self):
+        files = {**BASE,
+                 "scenes/level.tscn": (
+                     '[gd_scene format=3 uid="uid://level001"]\n'
+                     '[ext_resource type="Texture2D" path="./gone.png" id="1"]\n'
+                     '[ext_resource type="Script" path="../main.gd" id="2"]\n'),
+                 "main.gd": "extends Node\n"}
+        findings, _ = self.run_doctor(files)
+        missing = [f for f in findings if f.code == "missing-ext-resource"]
+        self.assertEqual(len(missing), 1)
+        self.assertIn("scenes/gone.png", missing[0].reference)
+
+    def test_uid_mismatch_stale_uid_is_warning(self):
+        files = {**BASE,
+                 "other.tscn": '[gd_scene format=3 uid="uid://other001"]\n',
+                 "main.tscn": (
+                     '[gd_scene format=3 uid="uid://main0001"]\n'
+                     '[ext_resource type="PackedScene" uid="uid://stale0001" '
+                     'path="res://other.tscn" id="1"]\n')}
+        findings, _ = self.run_doctor(files)
+        mismatch = [f for f in findings if f.code == "uid-mismatch"]
+        self.assertEqual(len(mismatch), 1)
+        # Stale UID resolves nowhere: Godot falls back to the path.
+        self.assertEqual(mismatch[0].severity, "warning")
+
+    def test_uid_not_declared_is_warning(self):
+        files = {**BASE,
+                 "hero.gd": "extends Node\n",
+                 "main.tscn": (
+                     '[gd_scene format=3 uid="uid://main0001"]\n'
+                     '[ext_resource type="Script" uid="uid://hero0001" '
+                     'path="res://hero.gd" id="1"]\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("uid-not-declared", self.codes(findings))
+        # Declaring it in a .uid sidecar clears the warning.
+        files["hero.gd.uid"] = "uid://hero0001\n"
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_unresolved_uid_references(self):
+        files = {**BASE,
+                 "main.gd": 'const A = preload("uid://nope00001")\n',
+                 "project.godot": BASE["project.godot"].replace(
+                     'run/main_scene="res://main.tscn"',
+                     'run/main_scene="uid://nope00002"')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(self.codes(findings).count("unresolved-uid"), 2)
+
+    def test_resolved_uid_preload_is_clean(self):
+        files = {**BASE,
+                 "main.gd": 'const A = preload("uid://main0001")\n'}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_duplicate_import_uid(self):
+        files = {**BASE,
+                 "a.png": "x", "b.png": "x",
+                 "a.png.import": '[remap]\n\nuid="uid://same00001"\n'
+                                 'source_file="res://a.png"\n',
+                 "b.png.import": '[remap]\n\nuid="uid://same00001"\n'
+                                 'source_file="res://b.png"\n'}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("duplicate-uid", self.codes(findings))
+
+    def test_orphan_uid_sidecar(self):
+        files = {**BASE, "gone.gd.uid": "uid://gone00001\n"}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("orphan-uid", self.codes(findings))
+
+    def test_duplicate_class_name(self):
+        files = {**BASE,
+                 "a.gd": "class_name Hero\nextends Node\n",
+                 "b.gd": "@tool\nclass_name Hero\nextends Node2D\n",
+                 "c.gd": "# class_name Hero\nextends Node\n"}
+        findings, _ = self.run_doctor(files)
+        dup = [f for f in findings if f.code == "duplicate-class-name"]
+        self.assertEqual(len(dup), 1)
+        self.assertIn("a.gd", dup[0].message)
+        self.assertIn("b.gd", dup[0].message)
+        self.assertNotIn("c.gd", dup[0].message)
+
+    def test_class_name_autoload_collision(self):
+        files = {**BASE,
+                 "save.gd": "class_name Save\nextends Node\n",
+                 "project.godot": BASE["project.godot"] + (
+                     '\n[autoload]\n\nSave="*res://save.gd"\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("class-autoload-collision", self.codes(findings))
+
+    def test_undefined_input_action(self):
+        files = {**BASE,
+                 "main.gd": (
+                     "func _physics_process(_d):\n"
+                     '\tif Input.is_action_just_pressed("jump"):\n\t\tpass\n'
+                     '\tvar axis = Input.get_axis("move_left", "move_right")\n'
+                     '\tif Input.is_action_pressed("ui_accept"):\n\t\tpass\n'),
+                 "project.godot": BASE["project.godot"] + (
+                     '\n[input]\n\njump={\n"deadzone": 0.5,\n"events": []\n}\n')}
+        findings, _ = self.run_doctor(files)
+        undefined = [f.reference for f in findings
+                     if f.code == "undefined-input-action"]
+        self.assertEqual(sorted(undefined), ["move_left", "move_right"])
+
+    def test_runtime_added_input_action_is_defined(self):
+        files = {**BASE,
+                 "main.gd": (
+                     'func _ready():\n\tInputMap.add_action("dash")\n'
+                     'func f():\n\tInput.action_press("dash")\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_preload_cycle(self):
+        files = {**BASE,
+                 "a.gd": 'const B = preload("res://b.gd")\n',
+                 "b.gd": 'const A = preload("res://a.gd")\n',
+                 "c.gd": 'const A = preload("res://a.gd")\n'}
+        findings, _ = self.run_doctor(files)
+        cycles = [f for f in findings if f.code == "preload-cycle"]
+        self.assertEqual(len(cycles), 1)
+        self.assertIn("a.gd -> b.gd -> a.gd", cycles[0].reference)
+
+    def test_relative_preload(self):
+        files = {**BASE,
+                 "scenes/player.gd": 'const H = preload("helper.gd")\n'
+                                     'const G = preload("gone.gd")\n',
+                 "scenes/helper.gd": "extends Node\n"}
+        findings, _ = self.run_doctor(files)
+        missing = [f for f in findings if f.code == "missing-script-load"]
+        self.assertEqual(len(missing), 1)
+        self.assertIn("scenes/gone.gd", missing[0].reference)
+
+    def test_case_collision_and_windows_unsafe_names(self):
+        files = {**BASE,
+                 "art/Hero.png": "x", "art/hero.png": "x",
+                 "art/hero.png.import": '[remap]\n\nsource_file="res://art/hero.png"\n',
+                 "con.gd": "extends Node\n",
+                 "notes.txt ": "x"}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("case-collision", self.codes(findings))
+        unsafe = [f for f in findings if f.code == "windows-unsafe-name"]
+        self.assertEqual(len(unsafe), 2)
+
+    def test_missing_import_for_referenced_asset_only(self):
+        files = {**BASE,
+                 "art/used.png": "x", "art/unused.png": "x",
+                 "main.gd": 'const T = preload("res://art/used.png")\n'}
+        findings, _ = self.run_doctor(files)
+        missing = [f for f in findings if f.code == "missing-import"]
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(missing[0].reference, "res://art/used.png")
+
+    def test_gitignore_must_cover_godot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), BASE)
+            (root / ".git").mkdir()
+            findings, _ = doctor.diagnose(root)
+            self.assertIn("gitignore-missing-godot",
+                          [f.code for f in findings])
+            (root / ".gitignore").write_text(".godot/\n", encoding="utf-8")
+            findings, _ = doctor.diagnose(root)
+            self.assertEqual(findings, [])
+
+    def test_concatenated_strings_are_not_literals(self):
+        files = {**BASE,
+                 "main.gd": (
+                     'func f(dir_name, suffix):\n'
+                     '\tInput.is_action_pressed("move_" + dir_name)\n'
+                     '\tvar a = preload("res://art/" + suffix)\n'
+                     '\tvar b = load("res://scenes/" + suffix + ".tscn")\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_calls_inside_string_literals_ignored(self):
+        files = {**BASE,
+                 "main.gd": (
+                     'func f(src):\n'
+                     '\tassert(src.contains("Input.is_action_pressed(\\"jump\\")"))\n'
+                     "\tassert(src.contains('preload(\"res://gone.tscn\")'))\n")}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_single_quoted_preload_checked(self):
+        files = {**BASE,
+                 "main.gd": "const A = preload('res://gone.tscn')\n"}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("missing-script-load", self.codes(findings))
+
+    def test_uid_resolving_elsewhere_is_error(self):
+        files = {**BASE,
+                 "other.tscn": '[gd_scene format=3 uid="uid://other001"]\n',
+                 "third.tscn": '[gd_scene format=3 uid="uid://third001"]\n',
+                 "main.tscn": (
+                     '[gd_scene format=3 uid="uid://main0001"]\n'
+                     '[ext_resource type="PackedScene" uid="uid://third001" '
+                     'path="res://other.tscn" id="1"]\n')}
+        findings, _ = self.run_doctor(files)
+        mismatch = [f for f in findings if f.code == "uid-mismatch"]
+        self.assertEqual(len(mismatch), 1)
+        self.assertEqual(mismatch[0].severity, "error")
+
+    def test_gdignore_folder_is_not_scanned(self):
+        files = {**BASE,
+                 "raw/.gdignore": "",
+                 "raw/broken.gd": 'const A = preload("res://gone.tscn")\n'
+                                  'class_name Hero\n',
+                 "hero.gd": "class_name Hero\nextends Node\n",
+                 "raw/tex.jpg": "x",
+                 "raw/mat.tres": (
+                     '[gd_resource format=3 uid="uid://mat000001"]\n'
+                     '[ext_resource type="Texture2D" uid="uid://tex000001" '
+                     'path="./tex.jpg" id="1"]\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_gitignore_ignoring_sidecars_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), BASE)
+            (root / ".git").mkdir()
+            (root / ".gitignore").write_text(".godot/\n*.uid\n*.import\n",
+                                             encoding="utf-8")
+            findings, _ = doctor.diagnose(root)
+            sidecar = [f for f in findings
+                       if f.code == "gitignore-ignores-sidecar"]
+            self.assertEqual(len(sidecar), 2)
+
+    def test_unknown_ui_action_is_warned_builtin_is_not(self):
+        files = {**BASE,
+                 "main.gd": (
+                     'func f():\n'
+                     '\tInput.is_action_pressed("ui_accept")\n'
+                     '\tInput.is_action_pressed("ui_accep")\n')}
+        findings, _ = self.run_doctor(files)
+        undefined = [f.reference for f in findings
+                     if f.code == "undefined-input-action"]
+        self.assertEqual(undefined, ["ui_accep"])
+
+    def test_addon_class_name_collision(self):
+        files = {**BASE,
+                 "addons/lib/hero.gd": "class_name Hero\nextends Node\n",
+                 "hero.gd": "class_name Hero\nextends Node\n"}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("duplicate-class-name", self.codes(findings))
+        # Duplicates purely inside addons are not reported by default.
+        files = {**BASE,
+                 "addons/a/hero.gd": "class_name Hero\nextends Node\n",
+                 "addons/b/hero.gd": "class_name Hero\nextends Node\n"}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+        findings, _ = self.run_doctor(files, include_addons=True)
+        self.assertIn("duplicate-class-name", self.codes(findings))
+
+    def test_preload_cycle_is_warning(self):
+        files = {**BASE,
+                 "a.gd": 'const B = preload("res://b.gd")\n',
+                 "b.gd": 'const A = preload("res://a.gd")\n'}
+        findings, _ = self.run_doctor(files)
+        cycles = [f for f in findings if f.code == "preload-cycle"]
+        self.assertEqual(len(cycles), 1)
+        self.assertEqual(cycles[0].severity, "warning")
+
+    def test_no_git_no_gitignore_finding(self):
+        findings, _ = self.run_doctor(BASE)
+        self.assertNotIn("gitignore-missing-godot", self.codes(findings))
+
+
+class DoctorV03Test(unittest.TestCase):
+    """Checks added in 0.3.0."""
+
+    def run_doctor(self, files, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), files)
+            return doctor.diagnose(root, **kwargs)
+
+    def codes(self, findings):
+        return [f.code for f in findings]
+
+    def test_undefined_ext_and_sub_resource_ids(self):
+        files = {**BASE, "main.tscn": (
+            '[gd_scene format=3 uid="uid://main0001"]\n'
+            '[ext_resource type="Script" path="res://main.gd" id="1"]\n'
+            '[sub_resource type="BoxShape3D" id="Box_1"]\n'
+            '[node name="Main" type="Node"]\n'
+            'script = ExtResource("1")\n'
+            'other = ExtResource("9_missing")\n'
+            'shape = SubResource("Box_1")\n'
+            'bad = SubResource("Nope_1")\n'),
+            "main.gd": "extends Node\n"}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("undefined-ext-resource-id", self.codes(findings))
+        self.assertIn("undefined-sub-resource-id", self.codes(findings))
+        self.assertEqual(len(findings), 2)
+
+    def test_duplicate_ext_resource_id(self):
+        files = {**BASE, "main.tscn": (
+            '[gd_scene format=3 uid="uid://main0001"]\n'
+            '[ext_resource type="Script" path="res://a.gd" id="1"]\n'
+            '[ext_resource type="Script" path="res://b.gd" id="1"]\n'),
+            "a.gd": "extends Node\n", "b.gd": "extends Node\n"}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("duplicate-ext-resource-id", self.codes(findings))
+
+    def test_plugin_cfg_script_missing(self):
+        files = {**BASE,
+                 "addons/cool/plugin.cfg":
+                     '[plugin]\nname="Cool"\nscript="plugin.gd"\n',
+                 "addons/ok/plugin.cfg":
+                     '[plugin]\nname="Ok"\nscript="ok.gd"\n',
+                 "addons/ok/ok.gd": "@tool\nextends EditorPlugin\n"}
+        findings, _ = self.run_doctor(files)
+        missing = [f for f in findings if f.code == "missing-plugin-script"]
+        self.assertEqual(len(missing), 1)
+        self.assertIn("addons/cool", missing[0].file)
+
+    def test_shader_include_missing(self):
+        files = {**BASE,
+                 "shaders/main.gdshader":
+                     'shader_type spatial;\n#include "res://shaders/common.gdshaderinc"\n'
+                     '#include "local.gdshaderinc"\n',
+                 "shaders/local.gdshaderinc": "// ok\n"}
+        findings, stats = self.run_doctor(files)
+        self.assertEqual(stats["shaders"], 2)
+        missing = [f for f in findings if f.code == "missing-shader-include"]
+        self.assertEqual(len(missing), 1)
+        self.assertIn("common", missing[0].reference)
+
+    def test_csharp_load_literals(self):
+        files = {**BASE,
+                 "Main.cs": (
+                     'using Godot;\n'
+                     'public partial class Main : Node {\n'
+                     '  void Ready() {\n'
+                     '    var a = GD.Load<PackedScene>("res://gone.tscn");\n'
+                     '    var b = ResourceLoader.Load("res://main.tscn");\n'
+                     '    // var c = GD.Load<PackedScene>("res://commented.tscn");\n'
+                     '  }\n}\n')}
+        findings, stats = self.run_doctor(files)
+        self.assertEqual(stats["csharp_scripts"], 1)
+        missing = [f for f in findings if f.code == "missing-script-load"]
+        self.assertEqual(len(missing), 1)
+        self.assertIn("gone.tscn", missing[0].reference)
+
+    def test_undefined_group(self):
+        files = {**BASE,
+                 "main.gd": (
+                     'func _ready():\n\tadd_to_group("enemies")\n'
+                     'func f():\n'
+                     '\tget_tree().get_nodes_in_group("enemies")\n'
+                     '\tget_tree().get_nodes_in_group("pickups")\n'
+                     '\tif is_in_group("player"):\n\t\tpass\n'),
+                 "main.tscn": (
+                     '[gd_scene format=3 uid="uid://main0001"]\n'
+                     '[node name="Main" type="Node" groups=["player"]]\n')}
+        findings, _ = self.run_doctor(files)
+        undefined = [f.reference for f in findings
+                     if f.code == "undefined-group"]
+        self.assertEqual(undefined, ["pickups"])
+
+    def test_global_group_definition(self):
+        files = {**BASE,
+                 "main.gd": 'func f():\n\tget_tree().call_group("ui", "refresh")\n',
+                 "project.godot": BASE["project.godot"] + (
+                     '\n[global_group]\n\nui=""\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_undefined_translation_key(self):
+        files = {**BASE,
+                 "i18n/strings.csv": "key,en,ko\nmenu.start,Start,시작\n",
+                 "main.gd": (
+                     'func f():\n'
+                     '\tvar a = tr("menu.start")\n'
+                     '\tvar b = tr("menu.quit")\n')}
+        findings, _ = self.run_doctor(files)
+        undefined = [f.reference for f in findings
+                     if f.code == "undefined-translation-key"]
+        self.assertEqual(undefined, ["menu.quit"])
+
+    def test_no_translation_csv_no_key_check(self):
+        files = {**BASE, "main.gd": 'func f():\n\tvar b = tr("menu.quit")\n'}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_export_presets_problems(self):
+        files = {**BASE,
+                 "data/keep.txt": "x",
+                 "export_presets.cfg": (
+                     '[preset.0]\nname="Windows"\nplatform="Windows Desktop"\n'
+                     'include_filter="res://data/*.txt,res://missing/*.bin"\n'
+                     '\n[preset.0.options]\n\n'
+                     '[preset.1]\nname="Windows"\nplatform="Windows Desktop"\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("duplicate-export-preset", self.codes(findings))
+        self.assertIn("export-include-no-match", self.codes(findings))
+        self.assertIn("export-preset-missing-options", self.codes(findings))
+
+    def test_shader_include_cycle_and_wrong_target(self):
+        files = {**BASE,
+                 "a.gdshaderinc": '#include "b.gdshaderinc"\n',
+                 "b.gdshaderinc": '#include "a.gdshaderinc"\n',
+                 "main.gdshader": 'shader_type spatial;\n#include "other.gdshader"\n',
+                 "other.gdshader": "shader_type spatial;\n"}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("shader-include-cycle", self.codes(findings))
+        self.assertIn("shader-include-not-inc", self.codes(findings))
+
+    def test_tr_n_and_duplicate_translation_key(self):
+        files = {**BASE,
+                 "i18n/strings.csv": (
+                     "keys,en,ko\nitem.one,One,하나\nitem.one,Uno,하나\n"),
+                 "main.gd": (
+                     'func f(n):\n'
+                     '\tvar a = tr_n("item.one", "item.many", n)\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("duplicate-translation-key", self.codes(findings))
+        undefined = [f.reference for f in findings
+                     if f.code == "undefined-translation-key"]
+        self.assertEqual(undefined, ["item.many"])
+
+    def test_data_csv_is_not_translation_csv(self):
+        files = {**BASE,
+                 "data/items.csv": "name,damage,weight\nsword,10,3\n",
+                 "main.gd": 'func f():\n\tvar b = tr("menu.quit")\n'}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_clean_export_presets(self):
+        files = {**BASE,
+                 "data/keep.txt": "x",
+                 "export_presets.cfg": (
+                     '[preset.0]\nname="Windows"\nplatform="Windows Desktop"\n'
+                     'include_filter="res://data/*.txt"\n'
+                     '\n[preset.0.options]\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+
+class DoctorV04Test(unittest.TestCase):
+    """CI adoption features added in 0.4.0."""
+
+    BROKEN = {**BASE,
+              "main.gd": 'const A = preload("res://gone.tscn")\n'
+                         'func f():\n\tInput.is_action_pressed("jump")\n'}
+
+    def test_ignore_code_and_exclude_glob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), self.BROKEN)
+            findings, stats = doctor.diagnose(
+                root, ignore_codes=("undefined-input-action",))
+            self.assertEqual([f.code for f in findings],
+                             ["missing-script-load"])
+            self.assertEqual(stats["suppressed"], 1)
+            findings, stats = doctor.diagnose(
+                root, exclude_patterns=("main.gd",))
+            self.assertEqual(findings, [])
+            self.assertEqual(stats["suppressed"], 2)
+
+    def test_baseline_round_trip_via_cli(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), self.BROKEN)
+            baseline = Path(tmp) / "baseline.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = doctor.main([str(root), "--write-baseline",
+                                    str(baseline)])
+            self.assertEqual(code, 0)
+            self.assertIn("wrote 2 findings", buf.getvalue())
+            # Baselined findings no longer fail the run.
+            with redirect_stdout(io.StringIO()):
+                code = doctor.main([str(root), "--baseline", str(baseline),
+                                    "--strict"])
+            self.assertEqual(code, 0)
+            # A new finding still fails.
+            (root / "extra.gd").write_text(
+                'const B = preload("res://also_gone.tscn")\n',
+                encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                code = doctor.main([str(root), "--baseline", str(baseline)])
+            self.assertEqual(code, 1)
+
+    def test_bad_baseline_is_usage_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), BASE)
+            bad = Path(tmp) / "bad.json"
+            bad.write_text("not json", encoding="utf-8")
+            self.assertEqual(
+                doctor.main([str(root), "--baseline", str(bad)]), 2)
+
+    def test_github_format_annotations(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), self.BROKEN)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = doctor.main([str(root), "--format", "github"])
+            self.assertEqual(code, 1)
+            out = buf.getvalue()
+            self.assertIn("::error file=main.gd,title=missing-script-load::",
+                          out)
+            self.assertIn("::warning file=main.gd,"
+                          "title=undefined-input-action::", out)
+            self.assertIn("1 errors, 1 warnings, 0 suppressed", out)
+
+    def test_github_escaping(self):
+        finding = doctor.Finding("error", "x-code", "a,b:c.gd",
+                                 "res://a%b", "line1\nline2")
+        line = doctor.github_annotation(finding)
+        self.assertIn("file=a%2Cb%3Ac.gd", line)
+        self.assertIn("res://a%25b", line)
+        self.assertIn("line1%0Aline2", line)
+        self.assertNotIn("\n", line)
+
+    def test_stale_baseline_entry_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), BASE)
+            baseline = Path(tmp) / "baseline.json"
+            baseline.write_text(json.dumps({"version": 1, "findings": [
+                {"code": "missing-script-load", "file": "main.gd",
+                 "reference": "res://gone.tscn", "count": 1}]}),
+                encoding="utf-8")
+            findings, _ = doctor.diagnose(
+                root, baseline=doctor.load_baseline(baseline))
+            self.assertEqual([f.code for f in findings],
+                             ["stale-baseline-entry"])
+            self.assertEqual(findings[0].severity, "warning")
+
+    def test_baseline_count_suppresses_only_that_many(self):
+        files = {**BASE, "main.gd":
+                 'const A = preload("res://gone.tscn")\n'
+                 'const B = preload("res://gone.tscn")\n'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), files)
+            baseline = {("missing-script-load", "main.gd",
+                         "res://gone.tscn"): 1}
+            findings, stats = doctor.diagnose(root, baseline=baseline)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(stats["suppressed"], 1)
+
+    def test_sarif_structure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), self.BROKEN)
+            findings, _ = doctor.diagnose(root)
+            report = doctor.sarif_report(findings)
+            self.assertEqual(report["version"], "2.1.0")
+            run = report["runs"][0]
+            self.assertEqual(run["tool"]["driver"]["name"],
+                             "godot-project-doctor")
+            rule_ids = {r["id"] for r in run["tool"]["driver"]["rules"]}
+            self.assertEqual(rule_ids, {"missing-script-load",
+                                        "undefined-input-action"})
+            self.assertEqual(len(run["results"]), 2)
+            for result in run["results"]:
+                self.assertIn(result["level"], ("error", "warning"))
+                self.assertIn("godotProjectDoctor/v1",
+                              result["partialFingerprints"])
+                uri = (result["locations"][0]["physicalLocation"]
+                       ["artifactLocation"]["uri"])
+                self.assertEqual(uri, "main.gd")
+
+    def test_ignore_cli_comma_list(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), self.BROKEN)
+            with redirect_stdout(io.StringIO()):
+                code = doctor.main(
+                    [str(root), "--strict",
+                     "--ignore", "missing-script-load,undefined-input-action"])
+            self.assertEqual(code, 0)
+
+
+class DoctorV05Test(unittest.TestCase):
+    """Checks added in 0.5.0."""
+
+    def run_doctor(self, files, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), files)
+            return doctor.diagnose(root, **kwargs)
+
+    def codes(self, findings):
+        return [f.code for f in findings]
+
+    def test_undefined_audio_bus(self):
+        files = {**BASE,
+                 "default_bus_layout.tres": (
+                     '[gd_resource type="AudioBusLayout" format=3]\n'
+                     'bus/0/name = &"Master"\nbus/1/name = &"Music"\n'),
+                 "main.gd": (
+                     'func f():\n'
+                     '\tAudioServer.get_bus_index("Music")\n'
+                     '\tAudioServer.get_bus_index("SFX")\n'
+                     '\tAudioServer.set_bus_name(2, "Voice")\n'
+                     '\tAudioServer.get_bus_index("Voice")\n')}
+        findings, _ = self.run_doctor(files)
+        undefined = [f.reference for f in findings
+                     if f.code == "undefined-audio-bus"]
+        self.assertEqual(undefined, ["SFX"])
+
+    def test_dynamic_bus_creation_skips_bus_check(self):
+        files = {**BASE, "main.gd": (
+            "func f(bus_name):\n"
+            "\tAudioServer.set_bus_name(1, bus_name)\n"
+            '\tAudioServer.get_bus_index("SFX")\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertNotIn("undefined-audio-bus", self.codes(findings))
+
+    def test_guarded_bus_reference_is_existence_check(self):
+        files = {**BASE, "main.gd": (
+            "func f():\n"
+            '\tvar bus = "SFX" if AudioServer.get_bus_index("SFX") >= 0 '
+            'else "Master"\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertNotIn("undefined-audio-bus", self.codes(findings))
+
+    def test_bus_property_in_scene(self):
+        files = {**BASE, "main.tscn": (
+            '[gd_scene format=3 uid="uid://main0001"]\n'
+            '[node name="Player" type="AudioStreamPlayer" parent="."]\n'
+            'bus = &"Echo"\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("undefined-audio-bus", self.codes(findings))
+
+    def test_undefined_signal_emit(self):
+        files = {**BASE,
+                 "base.gd": "class_name Base\nextends Node\n"
+                            "signal health_changed(value)\n",
+                 "main.gd": (
+                     "extends Base\n"
+                     "signal died\n"
+                     "func f():\n"
+                     '\temit_signal("died")\n'
+                     '\temit_signal("health_changed", 3)\n'
+                     '\temit_signal("exploded")\n'
+                     '\tother.emit_signal("whatever")\n')}
+        findings, _ = self.run_doctor(files)
+        undefined = [f.reference for f in findings
+                     if f.code == "undefined-signal"]
+        self.assertEqual(undefined, ["exploded"])
+
+    def test_emit_with_addon_base_is_not_judged(self):
+        files = {**BASE,
+                 "addons/lib/base.gd": "class_name AddonBase\nextends Node\n",
+                 "main.gd": 'extends AddonBase\nfunc f():\n'
+                            '\temit_signal("from_addon")\n'}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_orphans_opt_in(self):
+        files = {**BASE,
+                 "used.gd": "extends Node\n",
+                 "dead.gd": "extends Node\n",
+                 "art/used.png": "x",
+                 "art/used.png.import":
+                     '[remap]\n\nsource_file="res://art/used.png"\n',
+                 "art/dead.png": "x",
+                 "main.tscn": (
+                     '[gd_scene format=3 uid="uid://main0001"]\n'
+                     '[ext_resource type="Script" path="res://used.gd" id="1"]\n'
+                     '[ext_resource type="Texture2D" path="res://art/used.png" id="2"]\n'
+                     '[node name="Main" type="Node"]\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertNotIn("orphan-file", self.codes(findings))
+        findings, _ = self.run_doctor(files, orphans=True)
+        orphans = sorted(f.file for f in findings
+                         if f.code == "orphan-file")
+        self.assertEqual(orphans, ["art/dead.png", "dead.gd"])
+
+
+class DoctorV06Test(unittest.TestCase):
+    """Checks added in 0.6.0."""
+
+    def run_doctor(self, files, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), files)
+            return doctor.diagnose(root, **kwargs)
+
+    def codes(self, findings):
+        return [f.code for f in findings]
+
+    SCENE = (
+        '[gd_scene format=3 uid="uid://main0001"]\n'
+        '[ext_resource type="Script" path="res://main.gd" id="1"]\n'
+        '[node name="Main" type="Node"]\n'
+        'script = ExtResource("1")\n'
+        '[node name="Button" type="Button" parent="."]\n'
+        '[connection signal="pressed" from="Button" to="." '
+        'method="_on_button_pressed"]\n'
+        '[connection signal="pressed" from="Button" to="." '
+        'method="_on_missing"]\n'
+        '[connection signal="exploded" from="." to="." '
+        'method="_on_button_pressed"]\n')
+
+    def test_connection_method_and_signal(self):
+        files = {**BASE, "main.tscn": self.SCENE,
+                 "main.gd": "extends Node\nsignal exploded\n"
+                            "func _on_button_pressed():\n\tpass\n"}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(
+            [f.reference for f in findings
+             if f.code == "undefined-connection-method"],
+            ["_on_missing"])
+        self.assertNotIn("undefined-connection-signal",
+                         self.codes(findings))
+        files["main.gd"] = ("extends Node\n"
+                            "func _on_button_pressed():\n\tpass\n")
+        findings, _ = self.run_doctor(files)
+        self.assertIn("undefined-connection-signal", self.codes(findings))
+
+    def test_connection_missing_node(self):
+        files = {**BASE, "main.tscn": (
+            '[gd_scene format=3 uid="uid://main0001"]\n'
+            '[ext_resource type="PackedScene" path="res://main.tscn" id="9"]\n'
+            '[node name="Main" type="Node"]\n'
+            '[node name="Child" parent="." instance=ExtResource("9")]\n'
+            '[connection signal="pressed" from="Ghost" to="." '
+            'method="queue_free"]\n'
+            '[connection signal="pressed" from="Child/Inner" to="." '
+            'method="queue_free"]\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(
+            [f.reference for f in findings
+             if f.code == "undefined-connection-node"], ["Ghost"])
+
+    def test_undefined_animation(self):
+        files = {**BASE,
+                 "main.tscn": (
+                     '[gd_scene format=3 uid="uid://main0001"]\n'
+                     '[sub_resource type="AnimationLibrary" id="lib"]\n'
+                     '_data = {\n"idle": SubResource("a"),\n'
+                     '"run": SubResource("b")\n}\n'
+                     '[node name="Main" type="Node"]\n'),
+                 "main.gd": (
+                     "func f(player):\n"
+                     '\tplayer.play("idle")\n'
+                     '\tplayer.play("jump")\n'
+                     '\tplayer.queue("RESET")\n'
+                     '\tplayer.play("lib/idle")\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(
+            [f.reference for f in findings
+             if f.code == "undefined-animation"], ["jump"])
+
+    def test_animation_check_skipped_without_libraries(self):
+        files = {**BASE,
+                 "main.gd": 'func f(p):\n\tp.play("anything")\n'}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(findings, [])
+
+    def test_unsupported_config_version(self):
+        files = {**BASE, "project.godot": BASE["project.godot"].replace(
+            "config_version=5", "config_version=4")}
+        findings, _ = self.run_doctor(files)
+        self.assertIn("unsupported-config-version", self.codes(findings))
+
+    def test_large_file_opt_in(self):
+        files = {**BASE, "big.bin": "x" * 2048}
+        findings, _ = self.run_doctor(files)
+        self.assertNotIn("large-file", self.codes(findings))
+        findings, _ = self.run_doctor(files, max_file_size_mb=0.001)
+        large = [f for f in findings if f.code == "large-file"]
+        self.assertEqual([f.file for f in large], ["big.bin"])
+
+
+class DoctorV07Test(unittest.TestCase):
+    """Checks added in 0.7.0."""
+
+    def run_doctor(self, files, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), files)
+            return doctor.diagnose(root, **kwargs)
+
+    def codes(self, findings):
+        return [f.code for f in findings]
+
+    def test_merge_conflict_marker(self):
+        files = {**BASE, "main.gd": (
+            "extends Node\n<<<<<<< HEAD\nfunc a():\n\tpass\n"
+            "=======\nfunc b():\n\tpass\n>>>>>>> branch\n")}
+        findings, _ = self.run_doctor(files)
+        markers = [f for f in findings
+                   if f.code == "merge-conflict-marker"]
+        self.assertEqual(len(markers), 1)
+        self.assertEqual(markers[0].severity, "error")
+
+    def test_duplicate_node_name(self):
+        files = {**BASE, "main.tscn": (
+            '[gd_scene format=3 uid="uid://main0001"]\n'
+            '[node name="Main" type="Node"]\n'
+            '[node name="Child" type="Node" parent="."]\n'
+            '[node name="Child" type="Node" parent="."]\n'
+            '[node name="Child" type="Node" parent="Child"]\n')}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(
+            [f.reference for f in findings
+             if f.code == "duplicate-node-name"], ["Child"])
+
+    def test_undefined_connect_method(self):
+        files = {**BASE,
+                 "base.gd": "class_name Base\nextends Node\n"
+                            "func _on_base_event():\n\tpass\n",
+                 "main.gd": (
+                     "extends Base\n"
+                     "func _ready():\n"
+                     "\tbutton.pressed.connect(_on_button_pressed)\n"
+                     "\ttimer.timeout.connect(_on_base_event)\n"
+                     "\tarea.body_entered.connect(_on_missing.bind(1))\n"
+                     '\tvar c = Callable(self, "_on_button_pressed")\n'
+                     "func _on_button_pressed():\n\tpass\n")}
+        findings, _ = self.run_doctor(files)
+        self.assertEqual(
+            [f.reference for f in findings
+             if f.code == "undefined-connect-method"], ["_on_missing"])
+
+    def test_duplicates_opt_in(self):
+        files = {**BASE, "art/a.png": "same-bytes",
+                 "art/b.png": "same-bytes", "art/c.png": "other"}
+        findings, _ = self.run_doctor(files)
+        self.assertNotIn("duplicate-content", self.codes(findings))
+        findings, _ = self.run_doctor(files, duplicates=True)
+        self.assertEqual(
+            [(f.file, f.reference) for f in findings
+             if f.code == "duplicate-content"],
+            [("art/b.png", "art/a.png")])
+
+
+class DoctorV08Test(unittest.TestCase):
+    """Checks added in 0.8.0."""
+
+    def run_doctor(self, files, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), files)
+            return doctor.diagnose(root, **kwargs)
+
+    FILES = {**BASE,
+             "main.tscn": (
+                 '[gd_scene format=3 uid="uid://main0001"]\n'
+                 '[ext_resource type="Script" path="res://main.gd" id="1"]\n'
+                 '[node name="Main" type="Node"]\n'
+                 'script = ExtResource("1")\n'
+                 '[node name="UI" type="Control" parent="."]\n'
+                 '[node name="HealthBar" type="ProgressBar" parent="UI"]\n'
+                 'unique_name_in_owner = true\n'),
+             "main.gd": (
+                 "extends Node\n"
+                 "func _ready():\n"
+                 "\tvar a = $UI/HealthBar\n"
+                 "\tvar b = $%HealthBar\n"
+                 '\tvar c = get_node("UI")\n'
+                 "\tvar d = $UI/Missing\n"
+                 '\tvar e = get_node("Also/Missing")\n'
+                 '\tvar f = other.get_node_or_null("Fine")\n')}
+
+    def test_node_paths_opt_in(self):
+        findings, _ = self.run_doctor(self.FILES)
+        self.assertEqual(
+            [f for f in findings if f.code == "undefined-node-path"], [])
+        findings, _ = self.run_doctor(self.FILES, node_paths=True)
+        self.assertEqual(
+            sorted(f.reference for f in findings
+                   if f.code == "undefined-node-path"),
+            ["Also/Missing", "UI/Missing"])
+
+    def test_node_paths_unattached_script_not_judged(self):
+        files = {**BASE, "lonely.gd":
+                 "extends Node\nfunc f():\n\tvar x = $Nowhere\n"}
+        findings, _ = self.run_doctor(files, node_paths=True)
+        self.assertEqual(findings, [])
+
+
+class DoctorV09Test(unittest.TestCase):
+    """Config file and convenience flags added in 0.9.0."""
+
+    BROKEN = {**BASE,
+              "main.gd": 'const A = preload("res://gone.tscn")\n'
+                         'func f():\n\tInput.is_action_pressed("jump")\n',
+              "dead.gd": "extends Node\n"}
+
+    def run_cli(self, files, argv):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), files)
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = doctor.main([str(root)] + argv)
+            return code, out.getvalue(), err.getvalue()
+
+    def test_config_file_discovered_and_cli_wins(self):
+        files = {**self.BROKEN,
+                 "doctor.json": json.dumps(
+                     {"ignore": ["missing-script-load",
+                                 "undefined-input-action"],
+                      "strict": True})}
+        code, out, _ = self.run_cli(files, [])
+        self.assertEqual(code, 0)
+        # CLI --format json still works with config present.
+        code, out, _ = self.run_cli(files, ["--format", "json"])
+        self.assertEqual(json.loads(out)["suppressed"], 2)
+
+    def test_config_unknown_key_is_usage_error(self):
+        files = {**BASE, "doctor.json": '{"bogus": true}'}
+        code, _, err = self.run_cli(files, [])
+        self.assertEqual(code, 2)
+        self.assertIn("bogus", err)
+
+    def test_all_enables_opt_ins(self):
+        code, out, _ = self.run_cli(self.BROKEN, ["--all"])
+        self.assertIn("orphan-file", out)
+        code, out, _ = self.run_cli(self.BROKEN, [])
+        self.assertNotIn("orphan-file", out)
+
+    def test_quiet_prints_summary_only(self):
+        code, out, _ = self.run_cli(self.BROKEN, ["--quiet"])
+        self.assertEqual(code, 1)
+        self.assertNotIn("missing-script-load", out)
+        self.assertIn("1 errors, 1 warnings", out)
+
+
+class DoctorV13Test(unittest.TestCase):
+    """HTML report added in 1.3.0."""
+
+    def test_html_report_escapes_and_counts(self):
+        findings = [doctor.Finding(
+            "error", "missing-script-load", "main.gd",
+            "res://<gone>.tscn", "file <missing> & gone")]
+        stats = {"scenes": 1, "resources": 0, "scripts": 1,
+                 "csharp_scripts": 0, "shaders": 0, "imports": 0,
+                 "uids": 1, "suppressed": 2}
+        report = doctor.html_report(findings, stats, "/tmp/<proj>")
+        self.assertIn("<!DOCTYPE html>", report)
+        self.assertIn("1 errors, 0 warnings, 2 suppressed", report)
+        self.assertIn("res://&lt;gone&gt;.tscn", report)
+        self.assertNotIn("<gone>", report)
+        self.assertIn("/tmp/&lt;proj&gt;", report)
+
+    def test_html_format_via_cli(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), BASE)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = doctor.main([str(root), "--format", "html"])
+            self.assertEqual(code, 0)
+            self.assertIn("No findings.", buf.getvalue())
+
+
+class DoctorRobustnessTest(unittest.TestCase):
+    def test_unreadable_file_warns_instead_of_crashing(self):
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE,
+                                            "main.gd": "extends Node\n"})
+            target = root / "main.gd"
+            target.chmod(0)
+            try:
+                if os.access(target, os.R_OK):
+                    self.skipTest("running as root; chmod has no effect")
+                findings, _ = doctor.diagnose(root)
+            finally:
+                target.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            self.assertIn("unreadable-file",
+                          [f.code for f in findings])
 
 
 if __name__ == "__main__":
