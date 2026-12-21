@@ -54,6 +54,10 @@ project files and reports every dangling reference in seconds.
 | Writing to `res://` (`FileAccess.open(..., WRITE)`, `ResourceSaver.save(..., "res://…")`) — read-only in exported games; `@tool` scripts exempt | error |
 | Non-empty password/key stored in `export_presets.cfg` / `project.godot` (value never printed) | error |
 | `OS.has_feature("...")` tag that is neither built-in nor defined in any preset's `custom_features` | warning |
+| Two nodes in one scene sharing the same unique name (`%Name` ambiguity) | error |
+| `.gdextension` library/dependency path missing | error |
+| Same physical key bound to multiple input actions | warning |
+| Project name still the Godot default (`New Game Project`) | warning |
 
 `res://addons` is skipped by default (third-party code); pass
 `--include-addons` to scan it too. References from `project.godot` into
@@ -89,14 +93,16 @@ only new ones fail; stale baseline entries are reported), `--orphans`
 `--config FILE` (JSON; `doctor.json` in the project root is picked up
 automatically, command line wins), `--quiet`, `--version`.
 
+Findings carry a 1-based line number where the check knows it (text `file:line`, GitHub annotation `line=`, SARIF `startLine`, JSON `line`, HTML `File:line`); file-level findings (orphans, filename hazards, cycles...) have none. Baseline keys stay (code, file, reference), so baselines written before line numbers existed keep matching, and moving code within a file does not resurrect baselined findings. Duplicate findings point at the second/later, redundant occurrence (every owner is named in the message). In SARIF output a finding without a line omits `region` instead of inventing line 1, and findings that share a (code, file, reference) key get distinct `partialFingerprints` via a `:N` occurrence suffix.
+
 Exit codes: `0` clean · `1` findings · `2` no `project.godot` found.
 
 Example output on a broken project:
 
 ```
-ERROR   [missing-ext-resource] main.tscn: res://art/gone.png — referenced file does not exist
-ERROR   [missing-autoload] project.godot: res://autoload/save.gd — referenced file does not exist
-WARNING [case-mismatch] main.gd: res://art/hero.png — path casing differs from disk (res://art/Hero.png); breaks on case-sensitive filesystems
+ERROR   [missing-ext-resource] main.tscn:3: res://art/gone.png — referenced file does not exist
+ERROR   [missing-autoload] project.godot:14: res://autoload/save.gd — referenced file does not exist
+WARNING [case-mismatch] main.gd:27: res://art/hero.png — path casing differs from disk (res://art/Hero.png); breaks on case-sensitive filesystems
 scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports, 55 uids
 2 errors, 1 warnings
 ```
@@ -123,7 +129,7 @@ As a [pre-commit](https://pre-commit.com) hook:
 
 ```yaml
 - repo: https://github.com/sik8h/godot-project-doctor
-  rev: v1.2.0
+  rev: v1.5.0
   hooks:
     - id: godot-project-doctor
       args: [--strict]
@@ -148,7 +154,7 @@ Adopting it on a project with existing findings? Record them once with
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 96 tests, stdlib only
+python3 -m unittest discover -s tests   # 116 tests, stdlib only
 python3 godot_project_doctor.py example-project
 ```
 

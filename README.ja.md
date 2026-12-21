@@ -55,6 +55,10 @@ Godot 4 プロジェクトの壊れた `res://` 参照を、エンジンを実�
 | `res://` への書き込み（`FileAccess.open(..., WRITE)`、`ResourceSaver.save(..., "res://…")`）— エクスポート後は読み取り専用、`@tool` は除外 | エラー |
 | `export_presets.cfg`／`project.godot` に保存された空でないパスワード・キー（値は表示しない） | エラー |
 | 組み込みでもどのプリセットの `custom_features` にも無い `OS.has_feature("...")` タグ | 警告 |
+| 1シーンで同じユニーク名を持つノード2つ（`%Name` の曖昧さ） | エラー |
+| `.gdextension` ライブラリ／依存パス欠落 | エラー |
+| 同じ物理キーが複数の入力アクションに割り当てられている | 警告 |
+| プロジェクト名がまだ Godot のデフォルト（New Game Project）のまま | 警告 |
 
 `res://addons` はデフォルトでスキップされます（サードパーティ製コードのため）。
 `--include-addons` を渡すとスキャン対象に含められます。
@@ -84,14 +88,16 @@ SARIF 2.1.0）、`--strict`（警告でも失敗）、`--include-addons`、
 `--config FILE`（JSON。プロジェクトルートの `doctor.json` は自動で
 読まれ、コマンドラインが優先）、`--quiet`、`--version`。
 
+チェックが位置を知っている場合、結果には1始まりの行番号が付きます（テキスト `file:line`、GitHub注釈 `line=`、SARIF `startLine`、JSON `line`、HTML `File:line`）。ファイル単位の結果（孤立ファイル、ファイル名の危険、循環など）には行番号がありません。baselineのキーは (code, file, reference) のままなので、既存のbaselineはそのまま一致し、ファイル内でコードを移動しても記録済みの結果は復活しません。 重複の結果は2番目以降の冗長な出現箇所を指します（所有者はすべてメッセージに列挙されます）。SARIF出力では、行番号のない結果は1行目を捏造せず`region`を省略し、(code, file, reference)キーが同じ結果には`:N`の出現順サフィックスで区別された`partialFingerprints`が付きます。
+
 終了コード: `0` 問題なし · `1` 検出あり · `2` `project.godot` が見つからない。
 
 壊れたプロジェクトでの出力例:
 
 ```
-ERROR   [missing-ext-resource] main.tscn: res://art/gone.png — referenced file does not exist
-ERROR   [missing-autoload] project.godot: res://autoload/save.gd — referenced file does not exist
-WARNING [case-mismatch] main.gd: res://art/hero.png — path casing differs from disk (res://art/Hero.png); breaks on case-sensitive filesystems
+ERROR   [missing-ext-resource] main.tscn:3: res://art/gone.png — referenced file does not exist
+ERROR   [missing-autoload] project.godot:14: res://autoload/save.gd — referenced file does not exist
+WARNING [case-mismatch] main.gd:27: res://art/hero.png — path casing differs from disk (res://art/Hero.png); breaks on case-sensitive filesystems
 scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports, 55 uids
 2 errors, 1 warnings
 ```
@@ -118,7 +124,7 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 ## 開発
 
 ```bash
-python3 -m unittest discover -s tests   # テスト96件、標準ライブラリのみ
+python3 -m unittest discover -s tests   # テスト116件、標準ライブラリのみ
 python3 godot_project_doctor.py example-project
 ```
 

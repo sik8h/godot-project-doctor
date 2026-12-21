@@ -100,7 +100,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
-__version__ = "1.4.0"
+__version__ = "1.6.0"
 
 SKIP_DIRS = {".godot", ".git", "__pycache__"}
 RES_RE = re.compile(r'res://[^"\'\s\)\]]+')
@@ -281,6 +281,17 @@ class Finding:
     file: str  # project-relative path of the file containing the reference
     reference: str  # the res:// path (or uid / name) in question
     message: str
+    # 1-based line in `file` where the problem sits, when the check
+    # knows it; None for file-level findings (orphans, filenames...).
+    # Duplicate findings (duplicate-uid, duplicate-class-name,
+    # duplicate-node-name, ...) point at the second/later, redundant
+    # occurrence -- the one to delete -- with every owner named in
+    # the message; the one exception is a scanned class_name
+    # colliding only with an addon class_name, which points at the
+    # scanned script the user can edit.
+    # Deliberately not part of the baseline key (see finding_key), so
+    # baselines written before line numbers existed keep matching.
+    line: int | None = None
 
 
 @dataclass
@@ -292,29 +303,31 @@ class Scan:
     findings: list[Finding] = field(default_factory=list)
     # res:// path -> first file that referenced it (existing files only
     # are kept for the missing-.import check, decided later).
-    referenced: dict[str, str] = field(default_factory=dict)
+    referenced: dict[str, tuple[str, int | None]] = field(
+        default_factory=dict)
     checked_refs: set[str] = field(default_factory=set)
     # uid -> resource paths it resolves to; path -> uids it declares.
     uid_to_paths: dict[str, set[str]] = field(default_factory=dict)
     path_to_uids: dict[str, set[str]] = field(default_factory=dict)
     autoload_names: set[str] = field(default_factory=set)
+    identifiers: set[str] = field(default_factory=set)
     input_actions: set[str] = field(default_factory=set)
     runtime_actions: set[str] = field(default_factory=set)
-    action_refs: list[tuple[str, str]] = field(default_factory=list)
-    class_names: dict[str, list[str]] = field(default_factory=dict)
-    addon_class_names: dict[str, list[str]] = field(default_factory=dict)
+    action_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
+    class_names: dict[str, list[tuple[str, int | None]]] = field(default_factory=dict)
+    addon_class_names: dict[str, list[tuple[str, int | None]]] = field(default_factory=dict)
     gdignored: tuple[str, ...] = ()  # rel dir prefixes Godot ignores
     group_defs: set[str] = field(default_factory=set)
-    group_refs: list[tuple[str, str]] = field(default_factory=list)
-    tr_refs: list[tuple[str, str]] = field(default_factory=list)
+    group_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
+    tr_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
     shader_graph: dict[str, set[str]] = field(default_factory=dict)
     edges: dict[str, set[str]] = field(default_factory=dict)
     bus_defs: set[str] = field(default_factory=lambda: {"Master"})
-    bus_refs: list[tuple[str, str]] = field(default_factory=list)
+    bus_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
     bus_dynamic: bool = False
     script_signals: dict[str, set[str]] = field(default_factory=dict)
     script_extends: dict[str, str] = field(default_factory=dict)
-    emit_refs: list[tuple[str, str]] = field(default_factory=list)
+    emit_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
     orphans: bool = False
     script_texts: dict[str, str] = field(default_factory=dict)
     script_funcs: dict[str, set[str]] = field(default_factory=dict)
@@ -322,17 +335,17 @@ class Scan:
         default_factory=dict)
     scene_nodes: dict[str, set[str]] = field(default_factory=dict)
     scene_instances: dict[str, set[str]] = field(default_factory=dict)
-    connections: list[tuple[str, str, str, str, str]] = field(
+    connections: list[tuple[str, str, str, str, str, int | None]] = field(
         default_factory=list)
     animation_names: set[str] = field(default_factory=set)
-    animation_refs: list[tuple[str, str]] = field(default_factory=list)
-    feature_refs: list[tuple[str, str]] = field(default_factory=list)
+    animation_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
+    feature_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
     custom_feature_tags: set[str] = field(default_factory=set)
     max_file_size_mb: float | None = None
-    connect_refs: list[tuple[str, str]] = field(default_factory=list)
+    connect_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
     duplicates: bool = False
     node_paths_check: bool = False
-    node_refs: list[tuple[str, str]] = field(default_factory=list)
+    node_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
     scene_unique_names: dict[str, set[str]] = field(default_factory=dict)
     _file_cache: dict = field(default_factory=dict, repr=False)
 
@@ -354,27 +367,39 @@ class Scan:
     preload_graph: dict[str, set[str]] = field(default_factory=dict)
 
     def add(self, severity: str, code: str, file: str, reference: str,
-            message: str) -> None:
-        self.findings.append(Finding(severity, code, file, reference, message))
+            message: str, line: int | None = None) -> None:
+        self.findings.append(Finding(severity, code, file, reference,
+                                     message, line))
 
 
 def res_to_path(root: Path, res: str) -> Path:
     return root / res[len("res://"):]
 
 
+def path_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def case_mismatch(root: Path, res: str) -> str | None:
     """Return the on-disk relative path if `res` exists only with different
     letter casing, else None. Exact matches return None too."""
     rel = res[len("res://"):]
-    if (root / rel).exists():
+    if path_exists(root / rel):
         return None
     current = root
     actual_parts: list[str] = []
     for part in Path(rel).parts:
-        if not current.is_dir():
+        try:
+            if not current.is_dir():
+                return None
+            entries = list(current.iterdir())
+        except OSError:
             return None
         match = None
-        for entry in current.iterdir():
+        for entry in entries:
             if entry.name.lower() == part.lower():
                 match = entry
                 break
@@ -385,52 +410,111 @@ def case_mismatch(root: Path, res: str) -> str | None:
     return "/".join(actual_parts)
 
 
+def line_of(text: str, pos: int) -> int:
+    """1-based line number of offset `pos` in `text`."""
+    return text.count("\n", 0, pos) + 1
+
+
+def find_line_in_value(text: str, start_line: int | None,
+                       needle: str) -> int | None:
+    """Line of `needle` within the config value starting at
+    `start_line` (a key's definition line from parse_config).
+
+    A value may span lines (PackedStringArray, dictionaries), so scan
+    forward from the key line until the next key or section header.
+    Searching the whole file for the first match instead would point
+    at comments or earlier sections/presets repeating the same value.
+    Falls back to the key line itself when the needle is not found
+    verbatim (e.g. escaped in the raw text)."""
+    if start_line is None:
+        return None
+    if not needle:
+        return start_line
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if lineno < start_line:
+            continue
+        stripped = line.strip()
+        if lineno > start_line and (
+                (stripped.startswith("[") and stripped.endswith("]"))
+                or ("=" in stripped
+                    and not stripped.startswith((";", '"', "'")))):
+            break  # next key/section: the value has ended
+        if stripped.startswith(";"):
+            continue  # comment lines never define the value
+        if needle in line:
+            return lineno
+    return start_line
+
+
 def check_reference(scan: Scan, source: str, res: str, code: str,
-                    severity: str = "error") -> bool:
+                    severity: str = "error",
+                    line: int | None = None) -> bool:
     """Check a res:// reference. Returns True if the exact path exists."""
     res = res.split("::")[0]  # strip sub-resource suffixes if any
     scan.edges.setdefault(source, set()).add(res[len("res://"):])
     scan.checked_refs.add(res)
-    scan.referenced.setdefault(res, source)
-    if res_to_path(scan.root, res).exists():
+    scan.referenced.setdefault(res, (source, line))
+    if path_exists(res_to_path(scan.root, res)):
         return True
     actual = case_mismatch(scan.root, res)
     if actual is not None:
         scan.add("warning", "case-mismatch", source, res,
                  f"path casing differs from disk (res://{actual}); "
-                 "breaks on case-sensitive filesystems")
+                 "breaks on case-sensitive filesystems", line=line)
     else:
         scan.add(severity, code, source, res,
-                 "referenced file does not exist")
+                 "referenced file does not exist", line=line)
     return False
 
 
-def check_uid_reference(scan: Scan, source: str, uid: str) -> None:
+def check_uid_reference(scan: Scan, source: str, uid: str,
+                        line: int | None = None) -> None:
     for target in scan.uid_to_paths.get(uid, set()):
         scan.edges.setdefault(source, set()).add(target)
     if uid not in scan.uid_to_paths:
         scan.add("error", "unresolved-uid", source, uid,
-                 "uid:// reference does not resolve to any file in the project")
+                 "uid:// reference does not resolve to any file in the project",
+                 line=line)
 
 
-def parse_project_godot(text: str) -> dict[str, dict[str, str]]:
-    """Minimal section/key parser for project.godot.
+def parse_config(text: str) -> tuple[dict[str, dict[str, str]],
+                                      dict[tuple[str, str], int],
+                                      dict[str, int]]:
+    """Minimal section/key parser for Godot config-style files
+    (project.godot, export_presets.cfg, plugin.cfg, .gdextension),
+    preserving positions: also returns the 1-based definition line of
+    each (section, key) and of each [section] header.
 
     Values may span multiple lines (input maps); only single-line
     key=value pairs are captured, which covers every key we check.
+    Comment lines (`;...`) never define anything. A repeated key
+    overwrites the earlier value, so its recorded line is the last
+    definition; a repeated section header keeps the first header
+    line, where the section was introduced.
     """
     sections: dict[str, dict[str, str]] = {}
+    key_lines: dict[tuple[str, str], int] = {}
+    section_lines: dict[str, int] = {}
     current = ""
     sections[current] = {}
-    for line in text.splitlines():
+    for lineno, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
+        if stripped.startswith(";"):
+            continue
         if stripped.startswith("[") and stripped.endswith("]"):
             current = stripped[1:-1]
             sections.setdefault(current, {})
-        elif "=" in stripped and not stripped.startswith(";"):
+            section_lines.setdefault(current, lineno)
+        elif "=" in stripped:
             key, _, value = stripped.partition("=")
-            sections[current][key.strip().strip('"')] = value.strip()
-    return sections
+            key = key.strip().strip('"')
+            sections[current][key] = value.strip()
+            key_lines[(current, key)] = lineno
+    return sections, key_lines, section_lines
+
+
+def parse_project_godot(text: str) -> dict[str, dict[str, str]]:
+    return parse_config(text)[0]
 
 
 def unquote(value: str) -> str:
@@ -450,48 +534,65 @@ def read_text_safe(scan: Scan, path: Path, rel: str) -> str:
 def check_project_godot(scan: Scan) -> None:
     text = read_text_safe(scan, scan.root / "project.godot",
                           "project.godot")
-    cfg = parse_project_godot(text)
+    cfg, key_lines, _section_lines = parse_config(text)
     app = cfg.get("application", {})
-    if CONFLICT_MARKER_RE.search(text):
+    conflict = CONFLICT_MARKER_RE.search(text)
+    if conflict:
         scan.add("error", "merge-conflict-marker", "project.godot", "",
                  "leftover git merge-conflict markers; the file will "
-                 "not parse")
+                 "not parse", line=line_of(text, conflict.start()))
     version_match = CONFIG_VERSION_RE.search(text)
     if version_match and version_match.group(1) != "5":
         scan.add("warning", "unsupported-config-version", "project.godot",
                  "config_version=" + version_match.group(1),
                  "config_version is not 5, so this is not a Godot 4 "
                  "project (4 = Godot 3); this tool's checks target "
-                 "Godot 4 and results may be misleading")
+                 "Godot 4 and results may be misleading",
+                 line=line_of(text, version_match.start()))
 
     if not app.get("config/name"):
         scan.add("warning", "missing-name", "project.godot", "",
                  "application config/name is not set")
+    elif unquote(app["config/name"]) in (
+            "New Game Project", "New Project", "Godot Engine"):
+        scan.add("warning", "placeholder-project-name", "project.godot",
+                 unquote(app["config/name"]),
+                 "application config/name is still the Godot default; "
+                 "it shows in window titles and export metadata",
+                 line=key_lines.get(("application", "config/name")))
     main_scene = unquote(app.get("run/main_scene", ""))
     if not main_scene:
         scan.add("warning", "missing-main-scene", "project.godot", "",
                  "application run/main_scene is not set")
     elif main_scene.startswith("res://"):
         check_reference(scan, "project.godot", main_scene,
-                        "missing-main-scene-file")
+                        "missing-main-scene-file",
+                        line=key_lines.get(("application", "run/main_scene")))
     elif main_scene.startswith("uid://"):
-        check_uid_reference(scan, "project.godot", main_scene)
+        check_uid_reference(scan, "project.godot", main_scene,
+                            line=key_lines.get(("application", "run/main_scene")))
     icon = unquote(app.get("config/icon", ""))
     if icon.startswith("res://"):
         check_reference(scan, "project.godot", icon,
-                        "missing-icon", severity="warning")
+                        "missing-icon", severity="warning",
+                        line=key_lines.get(("application", "config/icon")))
 
     for name, value in cfg.get("autoload", {}).items():
         scan.autoload_names.add(name)
         path = unquote(value).lstrip("*")  # leading * = enabled singleton
         if path.startswith("res://"):
-            check_reference(scan, "project.godot", path, "missing-autoload")
+            check_reference(scan, "project.godot", path, "missing-autoload",
+                            line=key_lines.get(("autoload", name)))
         elif path.startswith("uid://"):
-            check_uid_reference(scan, "project.godot", path)
+            check_uid_reference(scan, "project.godot", path,
+                                line=key_lines.get(("autoload", name)))
 
     enabled = cfg.get("editor_plugins", {}).get("enabled", "")
     for res in RES_RE.findall(enabled):
-        check_reference(scan, "project.godot", res, "missing-editor-plugin")
+        check_reference(
+            scan, "project.godot", res, "missing-editor-plugin",
+            line=find_line_in_value(
+                text, key_lines.get(("editor_plugins", "enabled")), res))
 
     scan.group_defs.update(cfg.get("global_group", {}).keys())
 
@@ -499,10 +600,49 @@ def check_project_godot(scan: Scan) -> None:
         if value.startswith("{"):
             scan.input_actions.add(key)
 
+    input_section = re.search(
+        r"^\[input\]\s*$(.*?)(?=^\[|\Z)", text,
+        re.MULTILINE | re.DOTALL)
+    if input_section:
+        # Only the [input] section counts, and comment lines inside it
+        # define nothing: a commented-out binding must neither create
+        # a duplicate nor steal its line number.
+        section_text = "\n".join(
+            raw for raw in input_section.group(1).splitlines()
+            if not raw.strip().startswith(";"))
+        key_owners: dict[str, list[str]] = {}
+        for action, body in re.findall(
+                r"^(\w+)=\{(.*?)^\}", section_text,
+                re.MULTILINE | re.DOTALL):
+            if action.startswith("ui_"):
+                continue
+            for code in re.findall(
+                    r'"physical_keycode":\s*(\d+)', body):
+                if code != "0":
+                    key_owners.setdefault(code, []).append(action)
+        input_start = line_of(text, input_section.start(1))
+        for code, owners in sorted(key_owners.items()):
+            unique = sorted(set(owners))
+            if len(unique) > 1:
+                occurrences = [
+                    input_start + offset
+                    for offset, raw in enumerate(
+                        input_section.group(1).splitlines())
+                    if not raw.strip().startswith(";")
+                    and re.search(r'"physical_keycode":\s*' + code + r"\b",
+                                  raw)]
+                scan.add(
+                    "warning", "duplicate-input-binding",
+                    "project.godot", ", ".join(unique),
+                    f"physical keycode {code} is bound to multiple "
+                    "input actions; one key press triggers all of them",
+                    line=(occurrences[1] if len(occurrences) > 1
+                          else occurrences[0] if occurrences else None))
+
     # Every other res:// path in project settings (translations, audio
     # bus layout, boot splash, custom theme/font, default environment,
     # ...). Godot silently ignores several of these when missing.
-    for line in text.splitlines():
+    for lineno, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if stripped.startswith(";"):
             continue
@@ -515,20 +655,21 @@ def check_project_godot(scan: Scan) -> None:
                 continue  # pattern / template / directory, not a file path
             where = f" ({key})" if key else ""
             scan.checked_refs.add(res)
-            scan.referenced.setdefault(res, "project.godot")
-            if res_to_path(scan.root, res).exists():
+            scan.referenced.setdefault(res, ("project.godot", lineno))
+            if path_exists(res_to_path(scan.root, res)):
                 continue
             actual = case_mismatch(scan.root, res)
             if actual is not None:
                 scan.add("warning", "case-mismatch", "project.godot", res,
                          f"path casing differs from disk (res://{actual}); "
-                         "breaks on case-sensitive filesystems")
+                         "breaks on case-sensitive filesystems",
+                         line=lineno)
             else:
                 scan.add("warning", "missing-project-resource",
                          "project.godot", res,
                          f"project setting{where} points at a file that "
                          "does not exist; Godot silently ignores some "
-                         "missing setting paths")
+                         "missing setting paths", line=lineno)
 
 
 def strip_gd_comment(line: str) -> str:
@@ -614,37 +755,39 @@ def build_uid_registry(scan: Scan) -> None:
     when they are not scanned for findings; duplicate-UID findings are
     only reported among scanned files.
     """
-    declaring: dict[str, list[str]] = {}
+    declaring: dict[str, list[tuple[str, int | None]]] = {}
 
     def register(uid: str, resource_rel: str, declaring_rel: str,
-                 scanned: bool) -> None:
+                 scanned: bool, line: int | None = None) -> None:
         scan.uid_to_paths.setdefault(uid, set()).add(resource_rel)
         scan.path_to_uids.setdefault(resource_rel, set()).add(uid)
         if scanned:
-            declaring.setdefault(uid, []).append(declaring_rel)
+            declaring.setdefault(uid, []).append((declaring_rel, line))
 
     for path in scan.files(include_addons=True):
         rel = path.relative_to(scan.root).as_posix()
         scanned = scan.include_addons or not rel.startswith("addons/")
         suffix = path.suffix.lower()
         if suffix in (".tscn", ".tres"):
-            header = HEADER_UID_RE.search(read_head(path))
+            head = read_head(path)
+            header = HEADER_UID_RE.search(head)
             if header:
-                register(header.group("uid"), rel, rel, scanned)
+                register(header.group("uid"), rel, rel, scanned,
+                         line=line_of(head, header.start()))
         elif suffix == ".uid":
             uid = read_head(path).strip()
             if uid.startswith("uid://"):
-                register(uid, rel[: -len(".uid")], rel, scanned)
+                register(uid, rel[: -len(".uid")], rel, scanned, line=1)
         elif suffix == ".gd" and not scanned:
             # Addon class_names join Godot's global registry, so a
             # scanned script colliding with one is a real conflict even
             # though addon internals are not scanned for findings.
             text = read_text_safe(scan, path, rel)
-            for line in text.splitlines():
+            for lineno, line in enumerate(text.splitlines(), 1):
                 match = CLASS_NAME_RE.match(strip_gd_comment(line))
                 if match:
                     scan.addon_class_names.setdefault(
-                        match.group(1), []).append(rel)
+                        match.group(1), []).append((rel, lineno))
                     break
         elif suffix == ".import":
             head = read_head(path)
@@ -653,16 +796,20 @@ def build_uid_registry(scan: Scan) -> None:
                 source = IMPORT_SOURCE_RE.search(head)
                 resource_rel = (source.group("path")[len("res://"):]
                                 if source else rel[: -len(".import")])
-                register(match.group("uid"), resource_rel, rel, scanned)
+                register(match.group("uid"), resource_rel, rel, scanned,
+                         line=line_of(head, match.start()))
 
     for uid, owners in sorted(declaring.items()):
         if len(owners) > 1:
-            scan.add("error", "duplicate-uid", owners[0], uid,
-                     "same UID declared by: " + ", ".join(owners))
+            scan.add("error", "duplicate-uid", owners[1][0], uid,
+                     "same UID declared by: "
+                     + ", ".join(owner for owner, _ in owners),
+                     line=owners[1][1])
 
 
 def check_ext_resource_uid(scan: Scan, source: str, uid: str,
-                           target_rel: str) -> None:
+                           target_rel: str,
+                           line: int | None = None) -> None:
     declared = scan.path_to_uids.get(target_rel, set())
     if uid in declared:
         return
@@ -674,23 +821,26 @@ def check_ext_resource_uid(scan: Scan, source: str, uid: str,
                      f"{', '.join(sorted(resolves_elsewhere))}, not "
                      f"res://{target_rel} (which declares "
                      f"{', '.join(sorted(declared))}); Godot prefers the "
-                     "UID, so this may silently load the wrong resource")
+                     "UID, so this may silently load the wrong resource",
+                     line=line)
         else:
             scan.add("warning", "uid-mismatch", source, uid,
                      f"ext_resource UID disagrees with res://{target_rel}, "
                      f"which declares {', '.join(sorted(declared))}; "
                      "Godot falls back to the text path with a warning, "
-                     "and the stale UID may break after a reimport")
+                     "and the stale UID may break after a reimport",
+                     line=line)
     elif Path(target_rel).suffix.lower() in UID_BEARING_SUFFIXES:
         # A referenced importable asset without .import gets its own
         # finding; do not double-report the same root cause.
         if (Path(target_rel).suffix.lower() in IMPORTABLE_SUFFIXES
-                and not (scan.root / (target_rel + ".import")).exists()):
+                and not path_exists(scan.root / (target_rel + ".import"))):
             return
         scan.add("warning", "uid-not-declared", source, uid,
                  f"no file declares this UID for res://{target_rel} "
                  "(no header/.uid/.import entry); it may only exist in "
-                 "the local .godot UID cache and break on a fresh clone")
+                 "the local .godot UID cache and break on a fresh clone",
+                 line=line)
 
 
 def resolve_relative(source_rel: str, ref: str) -> str | None:
@@ -713,11 +863,14 @@ def resolve_relative(source_rel: str, ref: str) -> str | None:
 
 def check_scene_file(scan: Scan, rel: str, text: str) -> None:
     ext_ids: list[str] = []
+    ext_id_lines: dict[str, list[int]] = {}
     ext_paths: dict[str, str] = {}
     for match in EXT_RESOURCE_RE.finditer(text):
+        lineno = line_of(text, match.start())
         attrs = dict(ATTR_RE.findall(match.group(0)))
         if attrs.get("id"):
             ext_ids.append(attrs["id"])
+            ext_id_lines.setdefault(attrs["id"], []).append(lineno)
         path, uid = attrs.get("path", ""), attrs.get("uid", "")
         if attrs.get("id") and path:
             if path.startswith("res://"):
@@ -727,36 +880,50 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
                 if resolved:
                     ext_paths[attrs["id"]] = resolved
         if path.startswith("res://"):
-            if check_reference(scan, rel, path, "missing-ext-resource") and uid:
-                check_ext_resource_uid(scan, rel, uid, path[len("res://"):])
+            if check_reference(scan, rel, path, "missing-ext-resource",
+                               line=lineno) and uid:
+                check_ext_resource_uid(scan, rel, uid, path[len("res://"):],
+                                       line=lineno)
         elif path.startswith("uid://"):
-            check_uid_reference(scan, rel, path)
+            check_uid_reference(scan, rel, path, line=lineno)
         elif path:
             target_rel = resolve_relative(rel, path)
             if target_rel is None:
                 scan.add("error", "missing-ext-resource", rel, path,
-                         "relative ext_resource path escapes the project root")
+                         "relative ext_resource path escapes the project root",
+                         line=lineno)
             else:
                 check_reference(scan, rel, "res://" + target_rel,
-                                "missing-ext-resource")
-                if uid and (scan.root / target_rel).exists():
-                    check_ext_resource_uid(scan, rel, uid, target_rel)
+                                "missing-ext-resource", line=lineno)
+                if uid and path_exists(scan.root / target_rel):
+                    check_ext_resource_uid(scan, rel, uid, target_rel,
+                                           line=lineno)
         elif uid:
-            check_uid_reference(scan, rel, uid)
+            check_uid_reference(scan, rel, uid, line=lineno)
 
     for ext_id in sorted({i for i in ext_ids if ext_ids.count(i) > 1}):
         scan.add("error", "duplicate-ext-resource-id", rel, ext_id,
-                 "ext_resource id is defined more than once in this file")
+                 "ext_resource id is defined more than once in this file",
+                 line=ext_id_lines[ext_id][1])
     sub_ids = {dict(ATTR_RE.findall(m.group(0))).get("id", "")
                for m in SUB_RESOURCE_RE.finditer(text)}
-    for ref in sorted(set(EXT_REF_RE.findall(text)) - set(ext_ids)):
-        scan.add("error", "undefined-ext-resource-id", rel, ref,
-                 'ExtResource("%s") has no matching ext_resource '
-                 "definition; the scene fails to load" % ref)
-    for ref in sorted(set(SUB_REF_RE.findall(text)) - sub_ids):
-        scan.add("error", "undefined-sub-resource-id", rel, ref,
-                 'SubResource("%s") has no matching sub_resource '
-                 "definition; the scene fails to load" % ref)
+    for ref_re, known, code, label in (
+            (EXT_REF_RE, set(ext_ids), "undefined-ext-resource-id",
+             "ExtResource"),
+            (SUB_REF_RE, sub_ids, "undefined-sub-resource-id",
+             "SubResource")):
+        first_line: dict[str, int] = {}
+        for ref_match in ref_re.finditer(text):
+            first_line.setdefault(ref_match.group(1),
+                                  line_of(text, ref_match.start()))
+        for ref in sorted(set(first_line) - known):
+            scan.add("error", code, rel, ref,
+                     '%s("%s") has no matching %s definition; the scene '
+                     "fails to load" % (
+                         label, ref,
+                         "ext_resource" if label == "ExtResource"
+                         else "sub_resource"),
+                     line=first_line[ref])
     for groups in NODE_GROUPS_RE.findall(text):
         scan.group_defs.update(re.findall(r'"([^"]+)"', groups))
     scan.bus_defs.update(BUS_LAYOUT_NAME_RE.findall(text))
@@ -764,8 +931,9 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
         for literal in RES_LITERAL_RE.findall(text):
             scan.edges.setdefault(rel, set()).add(
                 literal[len("res://"):].split("::")[0])
-    for bus in BUS_PROPERTY_RE.findall(text):
-        scan.bus_refs.append((rel, bus))
+    for bus_match in BUS_PROPERTY_RE.finditer(text):
+        scan.bus_refs.append(
+            (rel, bus_match.group(1), line_of(text, bus_match.start())))
     for data in ANIM_LIBRARY_DATA_RE.findall(text):
         scan.animation_names.update(ANIM_KEY_RE.findall(data))
     if "SpriteFrames" in text:
@@ -773,8 +941,10 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
     node_scripts: dict[str, str] = {}
     node_paths: set[str] = set()
     instance_paths: set[str] = set()
-    sections = re.split(r"(?=^\[)", text, flags=re.MULTILINE)
-    for section in sections:
+    for section_match in re.finditer(r"^\[.*?(?=^\[|\Z)", text,
+                                     re.MULTILINE | re.DOTALL):
+        section = section_match.group(0)
+        section_line = line_of(text, section_match.start())
         node_match = NODE_SECTION_RE.match(section)
         if not node_match:
             continue
@@ -789,9 +959,16 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
         if node_path in node_paths:
             scan.add("error", "duplicate-node-name", rel, node_path,
                      "two sibling nodes share this name/path; Godot "
-                     "node paths must be unique within a scene")
+                     "node paths must be unique within a scene",
+                     line=section_line)
         if UNIQUE_NAME_RE.search(section):
-            scan.scene_unique_names.setdefault(rel, set()).add(name)
+            uniques = scan.scene_unique_names.setdefault(rel, set())
+            if name in uniques:
+                scan.add("error", "duplicate-unique-name", rel, name,
+                         "two nodes in this scene share the same "
+                         "unique name; %Name lookups become ambiguous",
+                         line=section_line)
+            uniques.add(name)
         node_paths.add(node_path)
         if "instance" in node_match.group(1):
             instance_paths.add(node_path)
@@ -807,7 +984,8 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
         attrs = dict(ATTR_RE.findall(match.group(1)))
         scan.connections.append((
             rel, attrs.get("signal", ""), attrs.get("from", "."),
-            attrs.get("to", "."), attrs.get("method", "")))
+            attrs.get("to", "."), attrs.get("method", ""),
+            line_of(text, match.start())))
 
 
 def check_script_file(scan: Scan, rel: str, text: str) -> None:
@@ -818,38 +996,39 @@ def check_script_file(scan: Scan, rel: str, text: str) -> None:
         for literal in RES_LITERAL_RE.findall(text):
             scan.edges.setdefault(rel, set()).add(
                 literal[len("res://"):].split("::")[0])
-    for line in text.splitlines():
+    for lineno, line in enumerate(text.splitlines(), 1):
         code = strip_gd_comment(line)
         if not code.strip():
             continue
         class_match = CLASS_NAME_RE.match(code)
         if class_match:
-            scan.class_names.setdefault(class_match.group(1), []).append(rel)
+            scan.class_names.setdefault(class_match.group(1), []).append(
+                (rel, lineno))
         for match in ADD_ACTION_RE.finditer(code):
             if not inside_string(code, match.start()):
                 scan.runtime_actions.add(match.group(2))
         for match in ACTION_REF_RE.finditer(code):
             if not inside_string(code, match.start()):
-                scan.action_refs.append((rel, match.group(2)))
+                scan.action_refs.append((rel, match.group(2), lineno))
         for match in ACTION_MULTI_RE.finditer(code):
             if inside_string(code, match.start()):
                 continue
             for group in (2, 4, 6, 8):
                 if match.group(group):
-                    scan.action_refs.append((rel, match.group(group)))
+                    scan.action_refs.append((rel, match.group(group), lineno))
         for match in GROUP_DEF_RE.finditer(code):
             if not inside_string(code, match.start()):
                 scan.group_defs.add(match.group(2))
         for match in GROUP_REF_RE.finditer(code):
             if not inside_string(code, match.start()):
-                scan.group_refs.append((rel, match.group(2)))
+                scan.group_refs.append((rel, match.group(2), lineno))
         for match in TR_RE.finditer(code):
             if not inside_string(code, match.start()):
-                scan.tr_refs.append((rel, match.group(2)))
+                scan.tr_refs.append((rel, match.group(2), lineno))
         for match in TR_N_RE.finditer(code):
             if not inside_string(code, match.start()):
-                scan.tr_refs.append((rel, match.group(2)))
-                scan.tr_refs.append((rel, match.group(4)))
+                scan.tr_refs.append((rel, match.group(2), lineno))
+                scan.tr_refs.append((rel, match.group(4), lineno))
         func_match = FUNC_DEF_RE.match(code)
         if func_match:
             scan.script_funcs.setdefault(rel, set()).add(func_match.group(1))
@@ -861,19 +1040,19 @@ def check_script_file(scan: Scan, rel: str, text: str) -> None:
                        else match.group(2) or match.group(3)
                        or match.group(5))
                 if ref:
-                    scan.node_refs.append((rel, ref))
+                    scan.node_refs.append((rel, ref, lineno))
         for match in CONNECT_CALLABLE_RE.finditer(code):
             if not inside_string(code, match.start()):
-                scan.connect_refs.append((rel, match.group(1)))
+                scan.connect_refs.append((rel, match.group(1), lineno))
         for match in CALLABLE_SELF_RE.finditer(code):
             if not inside_string(code, match.start()):
-                scan.connect_refs.append((rel, match.group(2)))
+                scan.connect_refs.append((rel, match.group(2), lineno))
         for match in ANIM_PLAY_RE.finditer(code):
             if not inside_string(code, match.start()):
-                scan.animation_refs.append((rel, match.group(2)))
+                scan.animation_refs.append((rel, match.group(2), lineno))
         for match in FEATURE_TAG_RE.finditer(code):
             if not inside_string(code, match.start()):
-                scan.feature_refs.append((rel, match.group(2)))
+                scan.feature_refs.append((rel, match.group(2), lineno))
         if not is_tool_script:
             for match in RES_WRITE_RE.finditer(code):
                 if inside_string(code, match.start()):
@@ -881,7 +1060,8 @@ def check_script_file(scan: Scan, rel: str, text: str) -> None:
                 target = match.group(2) or match.group(4)
                 scan.add("error", "res-write", rel, target,
                          "writing to res:// fails in an exported game "
-                         "(read-only); use user:// for saved data")
+                         "(read-only); use user:// for saved data",
+                         line=lineno)
         signal_match = SIGNAL_DEF_RE.match(code)
         if signal_match:
             scan.script_signals.setdefault(rel, set()).add(
@@ -902,10 +1082,10 @@ def check_script_file(scan: Scan, rel: str, text: str) -> None:
                 continue
             if BUS_GUARD_RE.match(code[match.end():]):
                 continue  # existence check, e.g. get_bus_index("X") >= 0
-            scan.bus_refs.append((rel, match.group(2)))
+            scan.bus_refs.append((rel, match.group(2), lineno))
         for match in EMIT_SIGNAL_RE.finditer(code):
             if not inside_string(code, match.start()):
-                scan.emit_refs.append((rel, match.group(2)))
+                scan.emit_refs.append((rel, match.group(2), lineno))
         for match in GD_LOAD_RE.finditer(code):
             if inside_string(code, match.start()):
                 continue
@@ -913,12 +1093,13 @@ def check_script_file(scan: Scan, rel: str, text: str) -> None:
             if "%" in ref or "{" in ref:
                 continue  # format-string template, resolved at runtime
             if ref.startswith("res://"):
-                exists = check_reference(scan, rel, ref, "missing-script-load")
+                exists = check_reference(scan, rel, ref, "missing-script-load",
+                                         line=lineno)
                 if fn == "preload" and exists and ref.endswith(".gd"):
                     scan.preload_graph.setdefault(rel, set()).add(
                         ref[len("res://"):])
             elif ref.startswith("uid://"):
-                check_uid_reference(scan, rel, ref)
+                check_uid_reference(scan, rel, ref, line=lineno)
                 if fn == "preload":
                     for target in scan.uid_to_paths.get(ref, set()):
                         if target.endswith(".gd"):
@@ -928,18 +1109,20 @@ def check_script_file(scan: Scan, rel: str, text: str) -> None:
                 target_rel = resolve_relative(rel, ref)
                 if target_rel is None:
                     scan.add("error", "missing-script-load", rel, ref,
-                             "relative preload path escapes the project root")
+                             "relative preload path escapes the project root",
+                             line=lineno)
                 elif check_reference(scan, rel, "res://" + target_rel,
-                                     "missing-script-load"):
+                                     "missing-script-load", line=lineno):
                     if target_rel.endswith(".gd"):
                         scan.preload_graph.setdefault(rel, set()).add(target_rel)
 
 
 def check_conflict_markers(scan: Scan, rel: str, text: str) -> None:
-    if CONFLICT_MARKER_RE.search(text):
+    match = CONFLICT_MARKER_RE.search(text)
+    if match:
         scan.add("error", "merge-conflict-marker", rel, "",
                  "leftover git merge-conflict markers; the file will "
-                 "not parse")
+                 "not parse", line=line_of(text, match.start()))
 
 
 def check_files(scan: Scan) -> dict[str, int]:
@@ -952,11 +1135,13 @@ def check_files(scan: Scan) -> dict[str, int]:
         if suffix in (".tscn", ".tres"):
             stats["scenes" if suffix == ".tscn" else "resources"] += 1
             text = read_text_safe(scan, path, rel)
+            scan.identifiers.update(re.findall(r"[A-Za-z_]\w*", text))
             check_conflict_markers(scan, rel, text)
             check_scene_file(scan, rel, text)
         elif suffix == ".gd":
             stats["scripts"] += 1
             text = read_text_safe(scan, path, rel)
+            scan.identifiers.update(re.findall(r"[A-Za-z_]\w*", text))
             check_conflict_markers(scan, rel, text)
             check_script_file(scan, rel, text)
         elif suffix == ".cs":
@@ -969,6 +1154,20 @@ def check_files(scan: Scan) -> dict[str, int]:
             text = read_text_safe(scan, path, rel)
             check_conflict_markers(scan, rel, text)
             check_shader_file(scan, rel, text)
+        elif suffix == ".gdextension":
+            text = read_text_safe(scan, path, rel)
+            cfg, key_lines, _ = parse_config(text)
+            seen_libs: set[str] = set()
+            for section in ("libraries", "dependencies"):
+                for key, raw in cfg.get(section, {}).items():
+                    for lib in re.findall(r'"(res://[^"]+)"', raw):
+                        if lib in seen_libs:
+                            continue
+                        seen_libs.add(lib)
+                        check_reference(
+                            scan, rel, lib, "missing-gdextension-library",
+                            line=find_line_in_value(
+                                text, key_lines.get((section, key)), lib))
         elif suffix == ".uid":
             if not (scan.root / rel[: -len(".uid")]).exists():
                 scan.add("warning", "orphan-uid", rel, rel[: -len(".uid")],
@@ -979,12 +1178,13 @@ def check_files(scan: Scan) -> dict[str, int]:
             match = IMPORT_SOURCE_RE.search(text)
             if match:
                 check_reference(scan, rel, match.group("path"),
-                                "orphan-import", severity="warning")
+                                "orphan-import", severity="warning",
+                                line=line_of(text, match.start()))
     return stats
 
 
 def check_csharp_file(scan: Scan, rel: str, text: str) -> None:
-    for line in text.splitlines():
+    for lineno, line in enumerate(text.splitlines(), 1):
         # Strip // comments without eating the // in res:// literals:
         # a comment starts at the first // that is outside a string.
         quote = ""
@@ -1009,24 +1209,31 @@ def check_csharp_file(scan: Scan, rel: str, text: str) -> None:
             if "%" in ref or "{" in ref:
                 continue
             if ref.startswith("res://"):
-                check_reference(scan, rel, ref, "missing-script-load")
+                check_reference(scan, rel, ref, "missing-script-load",
+                                line=lineno)
             elif ref.startswith("uid://"):
-                check_uid_reference(scan, rel, ref)
+                check_uid_reference(scan, rel, ref, line=lineno)
 
 
 def check_shader_file(scan: Scan, rel: str, text: str) -> None:
-    for ref in SHADER_INCLUDE_RE.findall(text):
+    for include_match in SHADER_INCLUDE_RE.finditer(text):
+        ref = include_match.group(1)
+        # group(1), not match.start(): the leading \s* can swallow
+        # preceding blank lines and skew the line number.
+        lineno = line_of(text, include_match.start(1))
         if ref.startswith("res://"):
             target_rel = ref[len("res://"):]
-            exists = check_reference(scan, rel, ref, "missing-shader-include")
+            exists = check_reference(scan, rel, ref, "missing-shader-include",
+                                     line=lineno)
         elif "://" not in ref:
             target_rel = resolve_relative(rel, ref)
             if target_rel is None:
                 scan.add("error", "missing-shader-include", rel, ref,
-                         "relative #include path escapes the project root")
+                         "relative #include path escapes the project root",
+                         line=lineno)
                 continue
             exists = check_reference(scan, rel, "res://" + target_rel,
-                                     "missing-shader-include")
+                                     "missing-shader-include", line=lineno)
         else:
             continue
         if not exists:
@@ -1034,7 +1241,7 @@ def check_shader_file(scan: Scan, rel: str, text: str) -> None:
         if not target_rel.lower().endswith(".gdshaderinc"):
             scan.add("error", "shader-include-not-inc", rel, ref,
                      "only .gdshaderinc files can be #included; including "
-                     "a .gdshader is a shader compile error")
+                     "a .gdshader is a shader compile error", line=lineno)
         else:
             scan.shader_graph.setdefault(rel, set()).add(target_rel)
 
@@ -1050,7 +1257,8 @@ def check_plugin_configs(scan: Scan) -> None:
         rel = cfg_path.relative_to(scan.root).as_posix()
         if any(rel.startswith(prefix) for prefix in scan.gdignored):
             continue
-        cfg = parse_project_godot(read_text_safe(scan, cfg_path, rel))
+        text = read_text_safe(scan, cfg_path, rel)
+        cfg, key_lines, _ = parse_config(text)
         script = unquote(cfg.get("plugin", {}).get("script", ""))
         if not script:
             scan.add("warning", "plugin-missing-script-key", rel, "",
@@ -1061,33 +1269,45 @@ def check_plugin_configs(scan: Scan) -> None:
         else:
             scan.add("error", "missing-plugin-script", rel, script,
                      "plugin.cfg script does not exist relative to the "
-                     "plugin folder; the editor cannot load this plugin")
+                     "plugin folder; the editor cannot load this plugin",
+                     line=key_lines.get(("plugin", "script")))
 
 
 def check_export_presets(scan: Scan) -> None:
     presets_path = scan.root / "export_presets.cfg"
     if not presets_path.is_file():
         return
-    cfg = parse_project_godot(read_text_safe(
-        scan, presets_path, "export_presets.cfg"))
+    text = read_text_safe(scan, presets_path, "export_presets.cfg")
+    cfg, key_lines, section_lines = parse_config(text)
     preset_sections = {k: v for k, v in cfg.items()
                        if re.fullmatch(r"preset\.\d+", k)}
-    names: dict[str, list[str]] = {}
+    names: dict[str, list[tuple[str, int | None]]] = {}
     all_files = [p.relative_to(scan.root).as_posix()
                  for p in scan.files(include_addons=True, gdignored=())]
-    for section, values in sorted(preset_sections.items()):
+    # File order, not lexicographic section order: "preset.10" sorts
+    # before "preset.2" as text, which would attribute a duplicate
+    # name to the wrong (earlier) preset header. The numeric index
+    # only breaks ties for a header line parse_config did not record.
+    ordered_presets = sorted(
+        preset_sections.items(),
+        key=lambda item: (section_lines.get(item[0]) is None,
+                          section_lines.get(item[0], 0),
+                          int(item[0].split(".")[1])))
+    for section, values in ordered_presets:
         name = unquote(values.get("name", ""))
         options = cfg.get(section + ".options", {})
         for tag in unquote(options.get("custom_features", "")).split(","):
             if tag.strip():
                 scan.custom_feature_tags.add(tag.strip())
         if name:
-            names.setdefault(name, []).append(section)
+            names.setdefault(name, []).append(
+                (section, section_lines.get(section)))
         if f"{section}.options" not in cfg:
             scan.add("warning", "export-preset-missing-options",
                      "export_presets.cfg", section,
                      "export preset has no .options section; Godot may "
-                     "reset or drop this preset")
+                     "reset or drop this preset",
+                     line=section_lines.get(section))
         include = unquote(values.get("include_filter", ""))
         for pattern in [p.strip() for p in include.split(",") if p.strip()]:
             rel_pattern = pattern[len("res://"):] if pattern.startswith(
@@ -1101,13 +1321,15 @@ def check_export_presets(scan: Scan) -> None:
                          "export_presets.cfg", pattern,
                          "include_filter pattern matches no file in the "
                          "project; the files it meant to ship are missing "
-                         "from exports")
+                         "from exports",
+                         line=key_lines.get((section, "include_filter")))
     for name, sections in sorted(names.items()):
         if len(sections) > 1:
             scan.add("warning", "duplicate-export-preset",
                      "export_presets.cfg", name,
                      "export preset name used by multiple presets: "
-                     + ", ".join(sections))
+                     + ", ".join(section for section, _ in sections),
+                     line=sections[1][1])
 
 
 SECRET_KEY_RE = re.compile(r"(password|secret|encryption_key)", re.I)
@@ -1120,7 +1342,8 @@ def check_secrets(scan: Scan) -> None:
         path = scan.root / filename
         if not path.is_file():
             continue
-        cfg = parse_project_godot(read_text_safe(scan, path, filename))
+        text = read_text_safe(scan, path, filename)
+        cfg, key_lines, _ = parse_config(text)
         for section, values in cfg.items():
             for key, raw in values.items():
                 if not SECRET_KEY_RE.search(key):
@@ -1133,7 +1356,8 @@ def check_secrets(scan: Scan) -> None:
                         "a non-empty password/key is stored in this "
                         "file; anyone with the repo can read it. Move "
                         "it to an environment variable or local-only "
-                        "config and rotate it if it was shared")
+                        "config and rotate it if it was shared",
+                        line=key_lines.get((section, key)))
 
 
 def check_translation_keys(scan: Scan) -> None:
@@ -1159,25 +1383,27 @@ def check_translation_keys(scan: Scan) -> None:
             continue
         csv_files += 1
         rel = path.relative_to(scan.root).as_posix()
-        for row in rows[1:]:
+        for row_lineno, row in enumerate(rows[1:], 2):
             if row and row[0].strip():
                 key = row[0].strip()
                 if key in keys:
                     scan.add("warning", "duplicate-translation-key", rel,
                              key,
                              "translation key is defined more than once; "
-                             "Godot requires unique keys")
+                             "Godot requires unique keys",
+                             line=row_lineno)
                 keys.add(key)
     if not csv_files:
         return
     reported: set[tuple[str, str]] = set()
-    for rel, key in scan.tr_refs:
+    for rel, key, lineno in scan.tr_refs:
         if key in keys or (rel, key) in reported or "%" in key:
             continue
         reported.add((rel, key))
         scan.add("warning", "undefined-translation-key", rel, key,
                  "tr() key is not in any translation CSV; players will "
-                 "see the raw key instead of translated text")
+                 "see the raw key instead of translated text",
+                 line=lineno)
 
 
 def check_filenames(scan: Scan) -> None:
@@ -1231,15 +1457,16 @@ def check_gitignore(scan: Scan) -> None:
                  ".gitignore does not cover .godot/; the generated UID/"
                  "import cache (and export credentials) will churn in git")
     if gitignore.is_file():
-        for line in read_text_safe(
-                scan, gitignore, ".gitignore").splitlines():
+        for lineno, line in enumerate(read_text_safe(
+                scan, gitignore, ".gitignore").splitlines(), 1):
             pattern = line.strip()
             if pattern in ("*.uid", "**/*.uid", "*.import", "**/*.import"):
                 scan.add("warning", "gitignore-ignores-sidecar",
                          ".gitignore", pattern,
                          f".gitignore pattern {pattern} hides sidecar "
                          "files Godot expects in version control; fresh "
-                         "clones will regenerate different UIDs/settings")
+                         "clones will regenerate different UIDs/settings",
+                         line=lineno)
 
 
 def declared_signals(scan: Scan, rel: str) -> tuple[set[str], bool]:
@@ -1267,7 +1494,7 @@ def _chain_values(scan: Scan, rel: str,
         if extends.startswith("res://"):
             current = extends[len("res://"):]
         elif extends in scan.class_names:
-            current = scan.class_names[extends][0]
+            current = scan.class_names[extends][0][0]
         elif extends in scan.addon_class_names:
             return declared, False
         else:
@@ -1298,7 +1525,7 @@ def check_orphans(scan: Scan) -> None:
         text = scan.script_texts.get(current)
         if text:
             for word in set(IDENT_RE.findall(text)):
-                for target in scan.class_names.get(word, []):
+                for target, _line in scan.class_names.get(word, []):
                     if target != current:
                         stack.append(target)
     for path in scan.files():
@@ -1350,7 +1577,7 @@ def check_node_paths(scan: Scan) -> None:
             attachments.setdefault(script_rel, []).append(
                 (scene_rel, node_path))
     reported: set[tuple[str, str]] = set()
-    for script_rel, ref in scan.node_refs:
+    for script_rel, ref, lineno in scan.node_refs:
         if (script_rel, ref) in reported or ref.startswith("/"):
             continue
         reported.add((script_rel, ref))
@@ -1363,7 +1590,8 @@ def check_node_paths(scan: Scan) -> None:
         scan.add("warning", "undefined-node-path", script_rel, ref,
                  "node path does not exist in any scene attaching "
                  "this script; get_node() will fail at runtime "
-                 "(runtime-added children are not visible here)")
+                 "(runtime-added children are not visible here)",
+                 line=lineno)
 
 
 def _node_ref_resolves(scan: Scan, scene_rel: str, node_path: str,
@@ -1391,17 +1619,25 @@ def check_cross_file(scan: Scan) -> None:
     for name, owners in sorted(scan.class_names.items()):
         addon_owners = scan.addon_class_names.get(name, [])
         if len(owners) > 1 or addon_owners:
-            scan.add("error", "duplicate-class-name", owners[0], name,
+            # Second scanned owner when there is one (duplicate
+            # convention above); otherwise the scanned script that
+            # collides with an addon class_name.
+            anchor = owners[1] if len(owners) > 1 else owners[0]
+            scan.add("error", "duplicate-class-name", anchor[0], name,
                      "class_name declared by multiple scripts: "
-                     + ", ".join(owners + addon_owners))
+                     + ", ".join(owner for owner, _ in
+                                 owners + addon_owners),
+                     line=anchor[1])
         if name in scan.autoload_names:
-            scan.add("warning", "class-autoload-collision", owners[0], name,
+            scan.add("warning", "class-autoload-collision", owners[0][0],
+                     name,
                      "class_name has the same name as an autoload singleton; "
-                     "one of them shadows the other")
+                     "one of them shadows the other",
+                     line=owners[0][1])
 
     defined = scan.input_actions | scan.runtime_actions | BUILTIN_UI_ACTIONS
     reported: set[tuple[str, str]] = set()
-    for rel, action in scan.action_refs:
+    for rel, action, lineno in scan.action_refs:
         if (not action or action in defined
                 or not ACTION_NAME_RE.fullmatch(action)
                 or (rel, action) in reported):
@@ -1412,20 +1648,21 @@ def check_cross_file(scan: Scan) -> None:
                  "is not a Godot built-in, and is never added with "
                  "InputMap.add_action() in scanned scripts (it may be "
                  "registered at runtime by unscanned code); querying an "
-                 "undefined action errors at runtime")
+                 "undefined action errors at runtime", line=lineno)
 
     # Referenced importable assets without a .import sidecar.
-    for res, source in sorted(scan.referenced.items()):
+    for res, (source, lineno) in sorted(scan.referenced.items()):
         rel = res[len("res://"):]
         if (Path(rel).suffix.lower() in IMPORTABLE_SUFFIXES
                 and (scan.root / rel).is_file()
-                and not (scan.root / (rel + ".import")).exists()):
+                and not path_exists(scan.root / (rel + ".import"))):
             scan.add("warning", "missing-import", source, res,
                      "referenced asset has no .import file; its import "
-                     "settings and UID will be regenerated on a fresh clone")
+                     "settings and UID will be regenerated on a fresh clone",
+                     line=lineno)
 
     reported_groups: set[tuple[str, str]] = set()
-    for rel, group in scan.group_refs:
+    for rel, group, lineno in scan.group_refs:
         if (group in scan.group_defs or "%" in group or "{" in group
                 or (rel, group) in reported_groups):
             continue
@@ -1433,10 +1670,11 @@ def check_cross_file(scan: Scan) -> None:
         scan.add("warning", "undefined-group", rel, group,
                  "group is queried but never defined (no add_to_group, "
                  "scene groups=[...], or [global_group] entry in scanned "
-                 "files); the query will always come back empty")
+                 "files); the query will always come back empty",
+                 line=lineno)
 
     reported_bus: set[tuple[str, str]] = set()
-    for rel, bus in ([] if scan.bus_dynamic else scan.bus_refs):
+    for rel, bus, lineno in ([] if scan.bus_dynamic else scan.bus_refs):
         if bus in scan.bus_defs or (rel, bus) in reported_bus:
             continue
         reported_bus.add((rel, bus))
@@ -1444,9 +1682,9 @@ def check_cross_file(scan: Scan) -> None:
                  "audio bus is referenced but not defined in any bus "
                  "layout and never created with "
                  "AudioServer.set_bus_name() in scanned scripts; "
-                 "get_bus_index() returns -1 for it")
+                 "get_bus_index() returns -1 for it", line=lineno)
 
-    for rel, signal_name in scan.emit_refs:
+    for rel, signal_name, lineno in scan.emit_refs:
         if signal_name in BUILTIN_SIGNALS:
             continue
         declared, known = declared_signals(scan, rel)
@@ -1454,9 +1692,10 @@ def check_cross_file(scan: Scan) -> None:
             scan.add("warning", "undefined-signal", rel, signal_name,
                      "emit_signal() names a signal this script and its "
                      "base scripts never declared; Godot prints an "
-                     "error and nothing is emitted")
+                     "error and nothing is emitted", line=lineno)
 
-    for rel, signal_name, from_path, to_path, method in scan.connections:
+    for (rel, signal_name, from_path, to_path, method,
+         lineno) in scan.connections:
         node_scripts = scan.scene_node_scripts.get(rel, {})
         known_nodes = scan.scene_nodes.get(rel, set())
         instances = scan.scene_instances.get(rel, set())
@@ -1470,7 +1709,7 @@ def check_cross_file(scan: Scan) -> None:
                      endpoint,
                      "scene connection endpoint node does not exist "
                      "in this scene; Godot silently drops such "
-                     "connections")
+                     "connections", line=lineno)
             break
         target_script = node_scripts.get(to_path)
         if target_script and method and method not in BUILTIN_METHODS:
@@ -1481,7 +1720,7 @@ def check_cross_file(scan: Scan) -> None:
                          f"scene connection targets node '{to_path}' "
                          f"whose script ({target_script}) and its base "
                          "scripts define no such method; the "
-                         "connection will not work")
+                         "connection will not work", line=lineno)
         source_script = node_scripts.get(from_path)
         if (source_script and signal_name
                 and signal_name not in BUILTIN_SIGNALS):
@@ -1492,19 +1731,26 @@ def check_cross_file(scan: Scan) -> None:
                          f"scene connection listens on node "
                          f"'{from_path}' whose script ({source_script}) "
                          "and its base scripts declare no such signal "
-                         "(built-in signals are exempt)")
+                         "(built-in signals are exempt)", line=lineno)
 
-    for rel, tag in scan.feature_refs:
+    for name in sorted(scan.autoload_names):
+        if name not in scan.identifiers:
+            scan.add("warning", "unused-autoload", "project.godot", name,
+                     "autoload is never referenced by name in scanned "
+                     "scripts or scenes; it still loads at startup "
+                     "(dynamic /root lookups are not seen)")
+
+    for rel, tag, lineno in scan.feature_refs:
         if (tag not in BUILTIN_FEATURE_TAGS
                 and tag not in scan.custom_feature_tags):
             scan.add("warning", "undefined-feature-tag", rel, tag,
                      "OS.has_feature() tag is not a built-in tag "
                      "and no export preset defines it in "
-                     "custom_features; check for a typo")
+                     "custom_features; check for a typo", line=lineno)
 
     if scan.animation_names:
         reported_anim: set[tuple[str, str]] = set()
-        for rel, name in scan.animation_refs:
+        for rel, name, lineno in scan.animation_refs:
             if (name in scan.animation_names or name == "RESET"
                     or name.rsplit("/", 1)[-1] in scan.animation_names
                     or (rel, name) in reported_anim):
@@ -1514,7 +1760,7 @@ def check_cross_file(scan: Scan) -> None:
                      "play()/queue() names an animation defined in no "
                      "animation library or sprite frames in scanned "
                      "scenes; imported or runtime-created animations "
-                     "are not visible to this check")
+                     "are not visible to this check", line=lineno)
 
     if scan.max_file_size_mb:
         limit = scan.max_file_size_mb * 1024 * 1024
@@ -1536,7 +1782,7 @@ def check_cross_file(scan: Scan) -> None:
                              "files bloat exports and git history")
 
     reported_connect: set[tuple[str, str]] = set()
-    for rel, method in scan.connect_refs:
+    for rel, method, lineno in scan.connect_refs:
         if (rel, method) in reported_connect:
             continue
         reported_connect.add((rel, method))
@@ -1545,7 +1791,7 @@ def check_cross_file(scan: Scan) -> None:
             scan.add("warning", "undefined-connect-method", rel, method,
                      "signal is connected to a callable this script "
                      "and its base scripts do not define; the "
-                     "connection fails at runtime")
+                     "connection fails at runtime", line=lineno)
 
     if scan.node_paths_check:
         check_node_paths(scan)
@@ -1683,7 +1929,7 @@ def diagnose(root: Path, include_addons: bool = False,
                     f"baseline entry [{code}] no longer occurs; remove "
                     "it from the baseline file"))
     kept.sort(key=lambda f: (f.severity != "error", f.file, f.code,
-                             f.reference))
+                             f.reference, f.line or 0))
     stats["suppressed"] = suppressed
     return kept, stats
 
@@ -1700,7 +1946,8 @@ def _gh_escape_property(text: str) -> str:
 def github_annotation(f: Finding) -> str:
     level = "error" if f.severity == "error" else "warning"
     ref = f" {f.reference}" if f.reference else ""
-    return (f"::{level} file={_gh_escape_property(f.file)},"
+    line = f",line={f.line}" if f.line else ""
+    return (f"::{level} file={_gh_escape_property(f.file)}{line},"
             f"title={_gh_escape_property(f.code)}::"
             f"{_gh_escape_data(f'[{f.code}]{ref} — {f.message}')}")
 
@@ -1717,21 +1964,46 @@ def sarif_report(findings: list[Finding]) -> dict:
         "shortDescription": {"text": code.replace("-", " ")},
         "defaultConfiguration": {"level": levels[code]},
     } for code in sorted(levels)]
+    # Fingerprints: the base hash covers the baseline key (code, file,
+    # reference), so it survives code moving within a file. Distinct
+    # findings can share that key (same missing path referenced twice,
+    # repeated duplicate names...); identical partialFingerprints
+    # would make SARIF consumers collapse them into one alert, so
+    # later occurrences get a ":N" suffix (the convention CodeQL uses
+    # for primaryLocationLineHash). Occurrences are numbered in line
+    # order, not input order, so the assignment is deterministic; the
+    # first occurrence keeps the unsuffixed hash earlier versions
+    # emitted, so existing alerts do not churn when a second
+    # occurrence appears. Identical-key findings are interchangeable,
+    # so renumbering after one is fixed only swaps which physical
+    # occurrence an alert tracks.
+    occurrence: dict[int, int] = {}
+    counts: dict[tuple[str, str, str], int] = {}
+    for index in sorted(range(len(findings)),
+                        key=lambda i: (finding_key(findings[i]),
+                                       findings[i].line or 0, i)):
+        key = finding_key(findings[index])
+        occurrence[index] = counts.get(key, 0)
+        counts[key] = occurrence[index] + 1
     results = []
-    for f in findings:
+    for index, f in enumerate(findings):
         fingerprint = hashlib.sha256(
             "|".join(finding_key(f)).encode("utf-8")).hexdigest()
+        if occurrence[index]:
+            fingerprint += f":{occurrence[index] + 1}"
         ref = f" {f.reference}" if f.reference else ""
+        physical: dict = {"artifactLocation": {"uri": f.file}}
+        if f.line:
+            # region/startLine are optional in SARIF 2.1.0 (and not
+            # marked required in GitHub's code-scanning subset), so a
+            # file-level finding omits region instead of inventing
+            # line 1, which would annotate an innocent line.
+            physical["region"] = {"startLine": f.line}
         results.append({
             "ruleId": f.code,
             "level": f.severity,
             "message": {"text": f"[{f.code}]{ref} — {f.message}"},
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": {"uri": f.file},
-                    "region": {"startLine": 1},
-                },
-            }],
+            "locations": [{"physicalLocation": physical}],
             "partialFingerprints": {
                 "godotProjectDoctor/v1": fingerprint,
             },
@@ -1769,6 +2041,46 @@ def load_config(path: Path) -> dict:
     return data
 
 
+def markdown_report(findings: list[Finding], stats: dict[str, int],
+                    project: str) -> str:
+    errors = sum(1 for f in findings if f.severity == "error")
+    warnings = len(findings) - errors
+    lines = [f"# godot-project-doctor report", "",
+             f"Project: `{project}` — **{errors} errors, "
+             f"{warnings} warnings**, "
+             f"{stats.get('suppressed', 0)} suppressed", ""]
+    if findings:
+        lines += ["| Severity | Code | Location | Reference | Message |",
+                  "| --- | --- | --- | --- | --- |"]
+        for f in findings:
+            where = f"{f.file}:{f.line}" if f.line else f.file
+            cells = [f.severity, f.code, where, f.reference, f.message]
+            lines.append("| " + " | ".join(
+                c.replace("|", "\\|").replace("\n", " ")
+                for c in cells) + " |")
+    else:
+        lines.append("No findings.")
+    return "\n".join(lines)
+
+
+def gitlab_report(findings: list[Finding]) -> list[dict]:
+    """GitLab Code Quality report format."""
+    severity = {"error": "major", "warning": "minor"}
+    report = []
+    for f in findings:
+        fingerprint = hashlib.sha1(
+            f"{f.code}|{f.file}|{f.reference}".encode()).hexdigest()
+        report.append({
+            "description": f"[{f.code}] {f.message}",
+            "check_name": f.code,
+            "fingerprint": fingerprint,
+            "severity": severity.get(f.severity, "minor"),
+            "location": {"path": f.file,
+                         "lines": {"begin": f.line or 1}},
+        })
+    return report
+
+
 def html_report(findings: list[Finding], stats: dict[str, int],
                 project: str) -> str:
     """Standalone HTML report; no external assets."""
@@ -1779,7 +2091,8 @@ def html_report(findings: list[Finding], stats: dict[str, int],
         rows.append(
             f'<tr class="{f.severity}"><td>{f.severity}</td>'
             f"<td><code>{html.escape(f.code)}</code></td>"
-            f"<td>{html.escape(f.file)}</td>"
+            f"<td>{html.escape(f.file)}"
+            f"{':' + str(f.line) if f.line else ''}</td>"
             f"<td>{html.escape(f.reference)}</td>"
             f"<td>{html.escape(f.message)}</td></tr>")
     body = ("\n".join(rows) if rows else
@@ -1807,7 +2120,7 @@ tr.warning td:first-child {{ color: #9a6a00; font-weight: bold; }}
 {stats['uids']} UIDs.</p>
 <p><strong>{errors} errors, {warnings} warnings, {stats.get('suppressed', 0)} suppressed</strong></p>
 <table>
-<tr><th>Severity</th><th>Code</th><th>File</th><th>Reference</th>
+<tr><th>Severity</th><th>Code</th><th>File:line</th><th>Reference</th>
 <th>Message</th></tr>
 {body}
 </table>
@@ -1826,7 +2139,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true",
                         help="emit findings as JSON (same as --format json)")
     parser.add_argument("--format",
-                        choices=("text", "json", "github", "sarif", "html"),
+                        choices=("text", "json", "github", "sarif", "html",
+                                 "markdown", "gitlab"),
                         default=None,
                         help="output format (default: text; github = "
                              "GitHub Actions annotations)")
@@ -1953,6 +2267,11 @@ def main(argv: list[str] | None = None) -> int:
             "suppressed": stats.get("suppressed", 0),
             "findings": [asdict(f) for f in findings],
         }, indent=2, ensure_ascii=False))
+    elif output_format == "markdown":
+        print(markdown_report(findings, stats, str(root)))
+    elif output_format == "gitlab":
+        print(json.dumps(gitlab_report(findings), indent=2,
+                         ensure_ascii=False))
     elif output_format == "html":
         print(html_report(findings, stats, str(root)))
     elif output_format == "sarif":
@@ -1967,7 +2286,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.quiet:
             for f in findings:
                 ref = f" {f.reference}" if f.reference else ""
-                print(f"{f.severity.upper():7} [{f.code}] {f.file}:{ref} "
+                where = f"{f.file}:{f.line}" if f.line else f.file
+                print(f"{f.severity.upper():7} [{f.code}] {where}:{ref} "
                       f"— {f.message}")
         print(f"scanned {stats['scenes']} scenes, {stats['resources']} resources, "
               f"{stats['scripts']} scripts, {stats['csharp_scripts']} C# scripts, "

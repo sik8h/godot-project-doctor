@@ -5,6 +5,7 @@ const PLAYER := preload("res://scenes/player.tscn")
 
 func _ready() -> void:
 	add_child(PLAYER.instantiate())
+	Save.save_game()
 
 
 func _physics_process(_delta: float) -> void:

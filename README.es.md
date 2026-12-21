@@ -55,6 +55,10 @@ referencia colgante en segundos.
 | Escribir en `res://` (`FileAccess.open(..., WRITE)`, `ResourceSaver.save(..., "res://…")`) — solo lectura al exportar; scripts `@tool` exentos | error |
 | Contraseña/clave no vacía guardada en `export_presets.cfg` / `project.godot` (el valor nunca se imprime) | error |
 | Etiqueta `OS.has_feature("...")` que no es integrada ni está en `custom_features` de ningún preset | advertencia |
+| Dos nodos en una escena con el mismo nombre único (ambigüedad `%Name`) | error |
+| Ruta de biblioteca/dependencia `.gdextension` ausente | error |
+| La misma tecla física está asignada a varias acciones de entrada | advertencia |
+| El nombre del proyecto sigue siendo el predeterminado de Godot (New Game Project) | advertencia |
 
 `res://addons` se omite por defecto (código de terceros); pasa
 `--include-addons` para escanearlo también. Las referencias desde
@@ -84,15 +88,17 @@ archivos inalcanzables), `--max-file-size MB`, `--duplicates`,
 (JSON; `doctor.json` en la raíz del proyecto se lee solo y la línea
 de comandos manda), `--quiet`, `--version`.
 
+Los hallazgos incluyen un número de línea (desde 1) cuando la comprobación lo conoce (texto `file:line`, anotación de GitHub `line=`, SARIF `startLine`, JSON `line`, HTML `File:line`); los hallazgos a nivel de archivo (huérfanos, nombres peligrosos, ciclos...) no tienen ninguno. Las claves de baseline siguen siendo (code, file, reference), así que los baselines anteriores siguen coincidiendo y mover código dentro de un archivo no revive hallazgos registrados. Los hallazgos de duplicados apuntan a la segunda aparición o posteriores, la redundante (todos los propietarios se nombran en el mensaje). En la salida SARIF, un hallazgo sin línea omite `region` en lugar de inventar la línea 1, y los hallazgos que comparten la clave (code, file, reference) reciben `partialFingerprints` distintos mediante un sufijo de aparición `:N`.
+
 Códigos de salida: `0` sin problemas · `1` hallazgos · `2` no se encontró
 `project.godot`.
 
 Salida de ejemplo en un proyecto roto:
 
 ```
-ERROR   [missing-ext-resource] main.tscn: res://art/gone.png — referenced file does not exist
-ERROR   [missing-autoload] project.godot: res://autoload/save.gd — referenced file does not exist
-WARNING [case-mismatch] main.gd: res://art/hero.png — path casing differs from disk (res://art/Hero.png); breaks on case-sensitive filesystems
+ERROR   [missing-ext-resource] main.tscn:3: res://art/gone.png — referenced file does not exist
+ERROR   [missing-autoload] project.godot:14: res://autoload/save.gd — referenced file does not exist
+WARNING [case-mismatch] main.gd:27: res://art/hero.png — path casing differs from disk (res://art/Hero.png); breaks on case-sensitive filesystems
 scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports, 55 uids
 2 errors, 1 warnings
 ```
@@ -123,7 +129,7 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 ## Desarrollo
 
 ```bash
-python3 -m unittest discover -s tests   # 96 pruebas, solo biblioteca estándar
+python3 -m unittest discover -s tests   # 116 pruebas, solo biblioteca estándar
 python3 godot_project_doctor.py example-project
 ```
 

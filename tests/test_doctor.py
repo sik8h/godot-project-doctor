@@ -695,9 +695,9 @@ class DoctorV04Test(unittest.TestCase):
                 code = doctor.main([str(root), "--format", "github"])
             self.assertEqual(code, 1)
             out = buf.getvalue()
-            self.assertIn("::error file=main.gd,title=missing-script-load::",
-                          out)
-            self.assertIn("::warning file=main.gd,"
+            self.assertIn("::error file=main.gd,line=1,"
+                          "title=missing-script-load::", out)
+            self.assertIn("::warning file=main.gd,line=3,"
                           "title=undefined-input-action::", out)
             self.assertIn("1 errors, 1 warnings, 0 suppressed", out)
 
@@ -1199,6 +1199,101 @@ class DoctorV14Test(unittest.TestCase):
                  if f.code == "undefined-feature-tag"], ["windwos"])
 
 
+class DoctorV15Test(unittest.TestCase):
+    def test_duplicate_unique_name(self):
+        scene = ("[gd_scene format=3]\n\n"
+                 "[node name=\"Main\" type=\"Node\"]\n\n"
+                 "[node name=\"Hud\" type=\"Control\" parent=\".\"]\n"
+                 "unique_name_in_owner = true\n\n"
+                 "[node name=\"Hud\" type=\"Control\" parent=\"Sub\"]\n"
+                 "unique_name_in_owner = true\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE, "main.tscn": scene})
+            findings, _ = doctor.diagnose(root)
+            self.assertIn("duplicate-unique-name",
+                          [f.code for f in findings])
+
+    def test_missing_gdextension_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE,
+                "addons/ext/ext.gdextension":
+                "[configuration]\nentry_symbol = \"init\"\n"
+                "[libraries]\n"
+                "windows.debug.x86_64 = \"res://addons/ext/bin/lib.dll\"\n"})
+            findings, _ = doctor.diagnose(root, include_addons=True)
+            self.assertIn("missing-gdextension-library",
+                          [f.code for f in findings])
+
+
+class DoctorStackTest(unittest.TestCase):
+    def test_duplicate_input_binding(self):
+        project = (
+            "config_version=5\n\n[application]\n\n"
+            'config/name="Demo"\nrun/main_scene="res://main.tscn"\n\n'
+            "[input]\n\n"
+            'jump={\n"deadzone": 0.5,\n"events": '
+            '[Object(InputEventKey,"physical_keycode":32)]\n}\n'
+            'fire={\n"deadzone": 0.5,\n"events": '
+            '[Object(InputEventKey,"physical_keycode":32)]\n}\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE,
+                                            "project.godot": project})
+            findings, _ = doctor.diagnose(root)
+            self.assertIn("duplicate-input-binding",
+                          [f.code for f in findings])
+
+
+    def test_placeholder_project_name(self):
+        project = BASE["project.godot"].replace(
+            'config/name="Demo"', 'config/name="New Game Project"')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE,
+                                            "project.godot": project})
+            findings, _ = doctor.diagnose(root)
+            self.assertIn("placeholder-project-name",
+                          [f.code for f in findings])
+
+
+    def test_overlong_reference_path_does_not_crash(self):
+        scene = ("[gd_scene format=3]\n\n"
+                 '[ext_resource type="Script" path="res://'
+                 + "a" * 300 + '.gd" id="1"]\n\n'
+                 '[node name="Main" type="Node"]\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE, "main.tscn": scene})
+            findings, _ = doctor.diagnose(root)
+            self.assertIn("missing-ext-resource",
+                          [f.code for f in findings])
+
+
+    def test_unused_autoload(self):
+        project = BASE["project.godot"] + (
+            '\n[autoload]\n\nSave="*res://save.gd"\n'
+            'Ghost="*res://ghost.gd"\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), {**BASE,
+                "project.godot": project,
+                "save.gd": "extends Node\n",
+                "ghost.gd": "extends Node\n",
+                "main.gd": "extends Node\nfunc f(): Save.save()\n"})
+            findings, _ = doctor.diagnose(root)
+            self.assertEqual(
+                [f.reference for f in findings
+                 if f.code == "unused-autoload"], ["Ghost"])
+
+
+    def test_markdown_and_gitlab_formats(self):
+        findings = [doctor.Finding("error", "missing-x", "a.tscn",
+                                   "res://x.gd", "gone | pipe", 3)]
+        md = doctor.markdown_report(findings, {"suppressed": 0}, "proj")
+        self.assertIn("1 errors, 0 warnings", md)
+        self.assertIn("gone \\| pipe", md)
+        gl = doctor.gitlab_report(findings)
+        self.assertEqual(gl[0]["severity"], "major")
+        self.assertEqual(gl[0]["location"]["lines"]["begin"], 3)
+        self.assertEqual(len(gl[0]["fingerprint"]), 40)
+
+
 class DoctorRobustnessTest(unittest.TestCase):
     def test_unreadable_file_warns_instead_of_crashing(self):
         import os
@@ -1216,6 +1311,323 @@ class DoctorRobustnessTest(unittest.TestCase):
                 target.chmod(stat.S_IRUSR | stat.S_IWUSR)
             self.assertIn("unreadable-file",
                           [f.code for f in findings])
+
+
+class DoctorLineNumbersTest(unittest.TestCase):
+    """Finding.line threading: scan sites record 1-based lines and
+    every output format carries them; baseline keys stay line-free."""
+
+    FILES = {**BASE, "main.gd": (
+        "extends Node\n"                                    # 1
+        "\n"                                                # 2
+        'const A = preload("res://gone.tscn")\n'            # 3
+        "\n"                                                # 4
+        "func f():\n"                                       # 5
+        '\tInput.is_action_pressed("jump")\n'                # 6
+        '\tget_tree().get_nodes_in_group("enemies")\n'       # 7
+        '\temit_signal("nope")\n'                            # 8
+        '\tOS.has_feature("bogus_tag")\n'                    # 9
+    )}
+
+    def diagnose_files(self, files, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), files)
+            return doctor.diagnose(root, **kwargs)
+
+    def test_script_and_cross_file_lines(self):
+        findings, _ = self.diagnose_files(self.FILES)
+        lines = {f.code: f.line for f in findings}
+        self.assertEqual(lines["missing-script-load"], 3)
+        self.assertEqual(lines["undefined-input-action"], 6)
+        self.assertEqual(lines["undefined-group"], 7)
+        self.assertEqual(lines["undefined-signal"], 8)
+        self.assertEqual(lines["undefined-feature-tag"], 9)
+
+    def test_scene_and_project_lines(self):
+        files = {**BASE,
+                 "project.godot": BASE["project.godot"].replace(
+                     "res://main.tscn", "res://gone.tscn"),
+                 "main.tscn": (
+                     '[gd_scene load_steps=2 format=3 uid="uid://main0001"]\n'  # 1
+                     "\n"                                                        # 2
+                     '[ext_resource type="Script" path="res://gone.gd" id="1"]\n'  # 3
+                     "\n"                                                        # 4
+                     '[node name="Main" type="Node"]\n'                          # 5
+                     "\n"                                                        # 6
+                     '[node name="Kid" type="Node" parent="."]\n'                # 7
+                     "\n"                                                        # 8
+                     '[node name="Kid" type="Node" parent="."]\n'                # 9
+                     "\n"                                                        # 10
+                     '[connection signal="ready" from="Nope" to="." '
+                     'method="_on_ready"]\n'                                     # 11
+                 )}
+        findings, _ = self.diagnose_files(files)
+        lines = {f.code: f.line for f in findings}
+        self.assertEqual(lines["missing-main-scene-file"], 6)
+        self.assertEqual(lines["missing-ext-resource"], 3)
+        self.assertEqual(lines["duplicate-node-name"], 9)
+        self.assertEqual(lines["undefined-connection-node"], 11)
+
+    def test_shader_and_csharp_lines(self):
+        files = {**BASE,
+                 "s.gdshader": 'shader_type canvas_item;\n\n'
+                               '#include "res://gone.gdshaderinc"\n',
+                 "C.cs": "using Godot;\n\npublic class C {\n"
+                         '  void F() { GD.Load("res://gone.tscn"); }\n}\n'}
+        findings, _ = self.diagnose_files(files)
+        lines = {(f.code, f.file): f.line for f in findings}
+        self.assertEqual(lines[("missing-shader-include", "s.gdshader")], 3)
+        self.assertEqual(lines[("missing-script-load", "C.cs")], 4)
+
+    def test_all_output_formats_carry_line(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), self.FILES)
+            findings, stats = doctor.diagnose(root)
+            by_code = {f.code: f for f in findings}
+            load = by_code["missing-script-load"]
+            self.assertIn("file=main.gd,line=3,",
+                          doctor.github_annotation(load))
+            report = doctor.sarif_report(findings)
+            starts = {r["ruleId"]: r["locations"][0]["physicalLocation"]
+                      ["region"]["startLine"]
+                      for r in report["runs"][0]["results"]}
+            self.assertEqual(starts["missing-script-load"], 3)
+            self.assertEqual(starts["undefined-input-action"], 6)
+            self.assertIn("main.gd:3",
+                          doctor.html_report(findings, stats, str(root)))
+            for fmt, needle in (("text", "main.gd:3:"),
+                                ("json", '"line": 3')):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    doctor.main([str(root), "--format", fmt])
+                self.assertIn(needle, buf.getvalue())
+
+    def test_file_level_finding_has_no_line(self):
+        findings, _ = self.diagnose_files(
+            {**BASE, "dead.gd": "extends Node\n"}, orphans=True)
+        orphan = [f for f in findings if f.code == "orphan-file"]
+        self.assertEqual(len(orphan), 1)
+        self.assertIsNone(orphan[0].line)
+        self.assertNotIn("line=", doctor.github_annotation(orphan[0]))
+        report = doctor.sarif_report(orphan)
+        physical = (report["runs"][0]["results"][0]["locations"][0]
+                    ["physicalLocation"])
+        # region/startLine are optional in SARIF 2.1.0: a file-level
+        # finding omits region instead of inventing line 1.
+        self.assertNotIn("region", physical)
+        self.assertEqual(physical["artifactLocation"]["uri"], "dead.gd")
+
+    def test_config_lines_skip_comments_and_earlier_keys(self):
+        # The same value in a comment, an earlier key, a second
+        # autoload and a commented-out editor_plugins line must not
+        # steal the line number of the real definition.
+        files = {**BASE, "project.godot": (
+            "config_version=5\n"                                   # 1
+            "\n"                                                   # 2
+            '; config/name="New Game Project" '
+            'run/main_scene="res://gone.tscn"\n'                   # 3
+            "[application]\n"                                      # 4
+            'config/name="New Game Project"\n'                     # 5
+            'config/icon="res://gone.tscn"\n'                      # 6
+            'run/main_scene="res://gone.tscn"\n'                   # 7
+            "[autoload]\n"                                         # 8
+            'Save="*res://gone.gd"\n'                              # 9
+            'Load="*res://gone.gd"\n'                              # 10
+            "[editor_plugins]\n"                                   # 11
+            '; enabled=PackedStringArray('
+            '"res://addons/x/plugin.cfg")\n'                       # 12
+            'enabled=PackedStringArray('
+            '"res://addons/x/plugin.cfg")\n'                       # 13
+        )}
+        findings, _ = self.diagnose_files(files)
+        lines = {}
+        for f in findings:
+            lines.setdefault(f.code, []).append(f.line)
+        self.assertEqual(lines["placeholder-project-name"], [5])
+        self.assertEqual(lines["missing-icon"], [6])
+        self.assertEqual(lines["missing-main-scene-file"], [7])
+        self.assertEqual(lines["missing-autoload"], [9, 10])
+        self.assertEqual(lines["missing-editor-plugin"], [13])
+
+    def test_multi_preset_lines_are_section_scoped(self):
+        # Identical include_filter/password lines in two presets, and
+        # a comment quoting the second preset's header, must resolve
+        # to each preset's own section.
+        files = {**BASE, "export_presets.cfg": (
+            '; [preset.1] include_filter="*.bin" password="x"\n'   # 1
+            "[preset.0]\n"                                         # 2
+            'name="Windows"\n'                                     # 3
+            'include_filter="*.bin"\n'                             # 4
+            "[preset.0.options]\n"                                 # 5
+            'password="aaa"\n'                                     # 6
+            "[preset.1]\n"                                         # 7
+            'name="Windows"\n'                                     # 8
+            'include_filter="*.bin"\n'                             # 9
+            "[preset.1.options]\n"                                 # 10
+            'password="bbb"\n'                                     # 11
+        )}
+        findings, _ = self.diagnose_files(files)
+        lines = {}
+        for f in findings:
+            lines.setdefault(f.code, []).append(f.line)
+        self.assertEqual(lines["export-include-no-match"], [4, 9])
+        self.assertEqual(lines["secret-in-config"], [6, 11])
+        # Duplicate findings point at the second occurrence.
+        self.assertEqual(lines["duplicate-export-preset"], [7])
+
+    def test_duplicate_preset_line_uses_file_order_not_lexicographic(self):
+        # "preset.10" < "preset.2" as text, so lexicographic section
+        # order attributed the duplicate to the earlier preset and
+        # listed the sections backwards. File (header-line) order
+        # decides which occurrence is the redundant second one.
+        def duplicate(presets):
+            files = {**BASE, "export_presets.cfg": presets}
+            findings, _ = self.diagnose_files(files)
+            found = [f for f in findings
+                     if f.code == "duplicate-export-preset"]
+            self.assertEqual(len(found), 1)
+            return found[0]
+
+        found = duplicate(
+            "[preset.2]\n"            # 1
+            'name="Windows"\n'        # 2
+            "[preset.2.options]\n"    # 3
+            "[preset.10]\n"           # 4
+            'name="Windows"\n'        # 5
+            "[preset.10.options]\n")  # 6
+        self.assertEqual(found.line, 4)
+        self.assertTrue(found.message.endswith("preset.2, preset.10"))
+
+        # Sections physically out of numeric order: the second header
+        # in the file is still the redundant occurrence.
+        found = duplicate(
+            "[preset.10]\n"           # 1
+            'name="Windows"\n'        # 2
+            "[preset.10.options]\n"   # 3
+            "[preset.2]\n"            # 4
+            'name="Windows"\n'        # 5
+            "[preset.2.options]\n")   # 6
+        self.assertEqual(found.line, 4)
+        self.assertTrue(found.message.endswith("preset.10, preset.2"))
+
+    def test_gdextension_and_plugin_lines_skip_comments(self):
+        files = {**BASE,
+                 "lib.gdextension": (
+                     '; linux.x86_64="res://bin/gone.so"\n'        # 1
+                     "[libraries]\n"                               # 2
+                     'linux.x86_64="res://bin/gone.so"\n'          # 3
+                     "[dependencies]\n"                            # 4
+                     'linux.x86_64="res://bin/other.so"\n'),       # 5
+                 "addons/x/plugin.cfg": (
+                     "[plugin]\n"                                  # 1
+                     'description="run main.gd to start"\n'         # 2
+                     'script="main.gd"\n')}                        # 3
+        findings, _ = self.diagnose_files(files)
+        lines = {(f.code, f.reference): f.line for f in findings}
+        self.assertEqual(
+            lines[("missing-gdextension-library", "res://bin/gone.so")], 3)
+        self.assertEqual(
+            lines[("missing-gdextension-library", "res://bin/other.so")], 5)
+        self.assertEqual(lines[("missing-plugin-script", "main.gd")], 3)
+
+    def test_duplicate_uid_and_class_point_at_second_owner(self):
+        files = {**BASE,
+                 "other.tscn": "\n[gd_scene format=3 "
+                               'uid="uid://main0001"]\n',
+                 "zzz.tscn": '[gd_scene format=3 uid="uid://main0001"]\n',
+                 "a.gd": "class_name Hero\nextends Node\n",
+                 "b.gd": "@tool\nclass_name Hero\nextends Node2D\n"}
+        findings, _ = self.diagnose_files(files)
+        dup_uid = [f for f in findings if f.code == "duplicate-uid"]
+        self.assertEqual([(f.file, f.line) for f in dup_uid],
+                         [("other.tscn", 2)])
+        dup_class = [f for f in findings
+                     if f.code == "duplicate-class-name"]
+        self.assertEqual([(f.file, f.line) for f in dup_class],
+                         [("b.gd", 2)])
+
+    def test_duplicate_input_binding_ignores_comments(self):
+        files = {**BASE, "project.godot": (
+            "config_version=5\n"                                   # 1
+            "\n"                                                   # 2
+            "[application]\n"                                      # 3
+            'config/name="Demo"\n'                                 # 4
+            'run/main_scene="res://main.tscn"\n'                   # 5
+            "\n"                                                   # 6
+            "[input]\n"                                            # 7
+            '; old bindings: "physical_keycode":32 '
+            '"physical_keycode":99\n'                              # 8
+            "jump={\n"                                             # 9
+            '"deadzone": 0.5,\n'                                   # 10
+            '"events": [Object(InputEventKey,'
+            '"physical_keycode":32)]\n'                            # 11
+            "}\n"                                                  # 12
+            "fire={\n"                                             # 13
+            '"deadzone": 0.5,\n'                                   # 14
+            '"events": [Object(InputEventKey,'
+            '"physical_keycode":32)]\n'                            # 15
+            "}\n"                                                  # 16
+            "dash={\n"                                             # 17
+            '"deadzone": 0.5,\n'                                   # 18
+            '"events": [Object(InputEventKey,'
+            '"physical_keycode":99)]\n'                            # 19
+            "}\n"                                                  # 20
+        )}
+        findings, _ = self.diagnose_files(files)
+        dup = [f for f in findings if f.code == "duplicate-input-binding"]
+        # Only the real 32/32 pair; the commented 99 creates nothing,
+        # and the line is the second real occurrence, not the comment.
+        self.assertEqual([f.line for f in dup], [15])
+
+    def test_sarif_fingerprints_distinguish_same_key_findings(self):
+        import hashlib
+        def finding(line):
+            return doctor.Finding(
+                "error", "missing-script-load", "main.gd",
+                "res://gone.tscn", "referenced file does not exist",
+                line=line)
+        findings = [finding(9), finding(3), finding(3)]
+        report = doctor.sarif_report(findings)
+        fps = [r["partialFingerprints"]["godotProjectDoctor/v1"]
+               for r in report["runs"][0]["results"]]
+        self.assertEqual(len(set(fps)), 3)
+        legacy = hashlib.sha256(
+            b"missing-script-load|main.gd|res://gone.tscn").hexdigest()
+        # First occurrence in line order keeps the legacy hash;
+        # later ones are suffixed, regardless of input order.
+        self.assertEqual(sorted(fps),
+                         sorted([legacy, legacy + ":2", legacy + ":3"]))
+        reversed_report = doctor.sarif_report(findings[::-1])
+        reversed_fps = [
+            r["partialFingerprints"]["godotProjectDoctor/v1"]
+            for r in reversed_report["runs"][0]["results"]]
+        self.assertEqual(sorted(reversed_fps), sorted(fps))
+
+    def test_baseline_key_ignores_line(self):
+        # A baseline written before line numbers existed (no line key)
+        # still suppresses, and new baselines do not record lines, so
+        # moving code within a file does not resurrect findings.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_project(Path(tmp), self.FILES)
+            baseline_path = Path(tmp) / "baseline.json"
+            baseline_path.write_text(json.dumps({"version": 1, "findings": [
+                {"code": "missing-script-load", "file": "main.gd",
+                 "reference": "res://gone.tscn", "count": 1}]}),
+                encoding="utf-8")
+            findings, _ = doctor.diagnose(
+                root, baseline=doctor.load_baseline(baseline_path))
+            self.assertNotIn("missing-script-load",
+                             [f.code for f in findings])
+            self.assertEqual(
+                doctor.finding_key(doctor.Finding(
+                    "error", "c", "f.gd", "r", "m", line=42)),
+                ("c", "f.gd", "r"))
+            out = Path(tmp) / "written.json"
+            doctor.write_baseline(out, findings)
+            for entry in json.loads(out.read_text())["findings"]:
+                self.assertNotIn("line", entry)
 
 
 if __name__ == "__main__":

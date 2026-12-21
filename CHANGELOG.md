@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.6.0 — 2026-12-21
+
+- Line numbers end to end: findings now carry a 1-based `line` where
+  the check knows it (script/scene/config/shader/C# scan sites and
+  cross-file reference checks), shown as text `file:line`, GitHub
+  annotation `line=`, real SARIF `startLine` (was fixed at 1), JSON
+  `line` (null when unknown) and HTML `File:line`. File-level
+  findings (orphans, filename hazards, cycles, missing settings...)
+  have no line, and SARIF omits the optional `region` for them
+  instead of inventing line 1. Config-file lines come from the
+  actual section/key definition, so comments or earlier
+  sections/presets repeating the same value no longer steal the
+  line number. Duplicate findings uniformly point at the
+  second/later, redundant occurrence (`duplicate-uid` and
+  `duplicate-class-name` now attribute to the second owner file;
+  refresh baselines holding those two codes; export presets are
+  ordered by header line, so `preset.10` no longer sorts before
+  `preset.2`). SARIF
+  `partialFingerprints` distinguish findings that share a
+  (code, file, reference) key with a `:N` occurrence suffix, so
+  consumers no longer collapse them into one alert. Baseline keys
+  are otherwise unchanged, so existing baselines keep matching and
+  moving code within a file does not resurrect baselined findings
+  (114 tests)
+- New checks: `duplicate-input-binding`, `placeholder-project-name`
+  (both warning; 101 tests)
+- Overlong reference paths no longer crash (found by fuzz audit, 1,000 cases)
+- New check: `unused-autoload` (warning)
+- New output formats: `--format markdown`, `--format gitlab` (GitLab Code Quality)
+- 116 tests
+
+## 1.5.0 — 2026-12-19 (local; not yet uploaded)
+
+- New checks: `duplicate-unique-name`, `missing-gdextension-library` (both error; 98 tests)
+
 ## 1.4.0 — 2026-12-19 (local; not yet uploaded)
 
 - Unreadable files now produce an `unreadable-file` warning instead

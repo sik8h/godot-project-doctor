@@ -50,6 +50,10 @@ CI에 바로 넣을 수 있는 종료 코드를 반환합니다.
 - `res://`에 쓰기(`FileAccess.open(..., WRITE)`, `ResourceSaver.save(..., "res://…")`) — 내보낸 게임에서는 읽기 전용, `@tool` 스크립트 제외 (오류)
 - `export_presets.cfg`·`project.godot`에 저장된 비어 있지 않은 비밀번호·키(값은 출력하지 않음) (오류)
 - 내장 태그도 아니고 어떤 프리셋의 `custom_features`에도 없는 `OS.has_feature("...")` 태그 (경고)
+- 한 씬에서 같은 유니크 이름을 쓰는 노드 2개(`%Name` 모호) (오류)
+- `.gdextension` 라이브러리·의존성 경로 누락 (오류)
+- 같은 물리 키가 여러 입력 액션에 묶임 (경고)
+- 프로젝트 이름이 Godot 기본값(`New Game Project`) 그대로 (경고)
 
 `res://addons`는 기본으로 건너뜁니다(`--include-addons`로 포함 가능).
 단, `project.godot`에서 addons를 가리키는 참조와 addons가 선언한 UID는
@@ -82,6 +86,8 @@ python3 godot_project_doctor.py . --quiet        # 요약만 출력
 # 프로젝트 루트에 doctor.json을 두면 자동으로 읽습니다 (명령행이 우선)
 ```
 
+검사 결과가 줄 번호를 아는 경우 1부터 시작하는 줄 번호를 함께 냅니다(텍스트 `file:line`, GitHub 주석 `line=`, SARIF `startLine`, JSON `line`, HTML `File:line`). 파일 단위 결과(고아 파일, 파일명 위험, 순환 등)는 줄 번호가 없습니다. baseline 키는 (code, file, reference) 그대로라 기존 baseline이 계속 맞고, 파일 안에서 코드를 옮겨도 baseline에 기록된 결과가 되살아나지 않습니다. 중복 결과는 두 번째 이후의 중복된 위치를 가리킵니다(모든 소유자는 메시지에 적힙니다). SARIF 출력에서 줄 번호가 없는 결과는 1행을 지어내지 않고 `region`을 생략하며, (code, file, reference) 키가 같은 결과들은 `:N` 발생 순번 접미사로 서로 다른 `partialFingerprints`를 받습니다.
+
 종료 코드: `0` 정상 · `1` 문제 발견 · `2` `project.godot` 없음
 
 ## CI
@@ -98,7 +104,7 @@ pre-commit 훅으로도 쓸 수 있습니다.
 
 ```yaml
 - repo: https://github.com/sik8h/godot-project-doctor
-  rev: v1.2.0
+  rev: v1.5.0
   hooks:
     - id: godot-project-doctor
       args: [--strict]
@@ -117,7 +123,7 @@ pre-commit 훅으로도 쓸 수 있습니다.
 ## 개발
 
 ```bash
-python3 -m unittest discover -s tests   # 테스트 96개, 표준 라이브러리만
+python3 -m unittest discover -s tests   # 테스트 116개, 표준 라이브러리만
 python3 godot_project_doctor.py example-project
 ```
 

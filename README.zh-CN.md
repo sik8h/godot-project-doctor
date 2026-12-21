@@ -52,6 +52,10 @@
 | 写入 `res://`（`FileAccess.open(..., WRITE)`、`ResourceSaver.save(..., "res://…")`）— 导出后只读，`@tool` 脚本除外 | 错误 |
 | `export_presets.cfg` / `project.godot` 中保存的非空密码/密钥（不打印值） | 错误 |
 | 既非内置、也不在任何预设 `custom_features` 中的 `OS.has_feature("...")` 标签 | 警告 |
+| 同一场景中两个节点使用相同唯一名（`%Name` 歧义） | 错误 |
+| `.gdextension` 库/依赖路径缺失 | 错误 |
+| 同一物理按键绑定到多个输入操作 | 警告 |
+| 项目名称仍为 Godot 默认值（New Game Project） | 警告 |
 
 默认跳过 `res://addons`（第三方代码）；传入 `--include-addons` 可一并扫描。
 `project.godot` 中指向 addons 的引用（自动加载、插件）始终会被检查。
@@ -78,14 +82,16 @@ godot-project-doctor path/to/your-godot-project --strict
 （全部可选检查）、`--config FILE`（JSON；项目根目录的 `doctor.json`
 会自动读取，命令行优先）、`--quiet`、`--version`。
 
+当检查知道位置时，结果会带有从 1 开始的行号（文本 `file:line`、GitHub 注释 `line=`、SARIF `startLine`、JSON `line`、HTML `File:line`）；文件级结果（孤立文件、文件名风险、循环等）没有行号。baseline 键仍为 (code, file, reference)，因此旧 baseline 继续匹配，在文件内移动代码也不会使已记录的结果重新出现。 重复类结果指向第二个及以后的冗余出现位置（所有所有者都会在消息中列出）。在 SARIF 输出中，没有行号的结果会省略 `region`，而不是虚构第 1 行；共享 (code, file, reference) 键的结果会通过 `:N` 出现序号后缀获得不同的 `partialFingerprints`。
+
 退出码：`0` 无问题 · `1` 发现问题 · `2` 未找到 `project.godot`。
 
 损坏项目上的输出示例：
 
 ```
-ERROR   [missing-ext-resource] main.tscn: res://art/gone.png — referenced file does not exist
-ERROR   [missing-autoload] project.godot: res://autoload/save.gd — referenced file does not exist
-WARNING [case-mismatch] main.gd: res://art/hero.png — path casing differs from disk (res://art/Hero.png); breaks on case-sensitive filesystems
+ERROR   [missing-ext-resource] main.tscn:3: res://art/gone.png — referenced file does not exist
+ERROR   [missing-autoload] project.godot:14: res://autoload/save.gd — referenced file does not exist
+WARNING [case-mismatch] main.gd:27: res://art/hero.png — path casing differs from disk (res://art/Hero.png); breaks on case-sensitive filesystems
 scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports, 55 uids
 2 errors, 1 warnings
 ```
@@ -112,7 +118,7 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 ## 开发
 
 ```bash
-python3 -m unittest discover -s tests   # 96 个测试，仅用标准库
+python3 -m unittest discover -s tests   # 116 个测试，仅用标准库
 python3 godot_project_doctor.py example-project
 ```
 
