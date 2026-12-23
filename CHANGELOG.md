@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows and macOS: a `res://` path written with the wrong letter casing
+  is now reported as `case-mismatch`. It passed silently there before
 - Security: the GitHub Action passes its inputs through environment
   variables instead of pasting them into the shell script, so a crafted
   `project` or `args` value can no longer run commands. `args` still

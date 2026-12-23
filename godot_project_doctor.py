@@ -101,6 +101,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from bisect import bisect_left
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
@@ -337,6 +338,8 @@ class Scan:
     emit_refs: list[tuple[str, str, int | None]] = field(default_factory=list)
     orphans: bool = False
     script_texts: dict[str, str] = field(default_factory=dict)
+    # directory -> entry names, filled only on case-insensitive filesystems.
+    dir_names: dict[Path, set[str]] = field(default_factory=dict)
     script_funcs: dict[str, set[str]] = field(default_factory=dict)
     scene_node_scripts: dict[str, dict[str, str]] = field(
         default_factory=dict)
@@ -390,12 +393,40 @@ def path_exists(path: Path) -> bool:
         return False
 
 
+def ref_exists(scan: Scan, res: str) -> bool:
+    """True if `res` exists with exactly this letter casing.
+
+    Windows and macOS answer exists() for any casing, so there each path
+    part is also compared with the directory listing.
+    """
+    target = res_to_path(scan.root, res)
+    if not path_exists(target):
+        return False
+    # project.godot is always there; if PROJECT.GODOT "exists" too, the
+    # filesystem ignores case.
+    if not path_exists(scan.root / "PROJECT.GODOT"):
+        return True
+    current = scan.root
+    for part in Path(res[len("res://"):]).parts:
+        if part not in (".", ".."):
+            names = scan.dir_names.get(current)
+            if names is None:
+                try:
+                    names = {unicodedata.normalize("NFC", name)
+                             for name in os.listdir(current)}
+                except OSError:
+                    return True
+                scan.dir_names[current] = names
+            if unicodedata.normalize("NFC", part) not in names:
+                return False
+        current = current / part
+    return True
+
+
 def case_mismatch(root: Path, res: str) -> str | None:
     """Return the on-disk relative path if `res` exists only with different
     letter casing, else None. Exact matches return None too."""
     rel = res[len("res://"):]
-    if path_exists(root / rel):
-        return None
     current = root
     actual_parts: list[str] = []
     for part in Path(rel).parts:
@@ -407,14 +438,17 @@ def case_mismatch(root: Path, res: str) -> str | None:
             return None
         match = None
         for entry in entries:
-            if entry.name.lower() == part.lower():
+            if entry.name == part:
                 match = entry
                 break
+            if match is None and entry.name.lower() == part.lower():
+                match = entry
         if match is None:
             return None
         actual_parts.append(match.name)
         current = match
-    return "/".join(actual_parts)
+    actual = "/".join(actual_parts)
+    return None if actual == Path(rel).as_posix() else actual
 
 
 @lru_cache(maxsize=4)
@@ -477,7 +511,7 @@ def check_reference(scan: Scan, source: str, res: str, code: str,
     scan.edges.setdefault(source, set()).add(res[len("res://"):])
     scan.checked_refs.add(res)
     scan.referenced.setdefault(res, (source, line))
-    if path_exists(res_to_path(scan.root, res)):
+    if ref_exists(scan, res):
         return True
     actual = case_mismatch(scan.root, res)
     if actual is not None:
@@ -678,7 +712,7 @@ def check_project_godot(scan: Scan) -> None:
             where = f" ({key})" if key else ""
             scan.checked_refs.add(res)
             scan.referenced.setdefault(res, ("project.godot", lineno))
-            if path_exists(res_to_path(scan.root, res)):
+            if ref_exists(scan, res):
                 continue
             actual = case_mismatch(scan.root, res)
             if actual is not None:
@@ -1685,6 +1719,7 @@ def check_cross_file(scan: Scan) -> None:
         rel = res[len("res://"):]
         if (Path(rel).suffix.lower() in IMPORTABLE_SUFFIXES
                 and (scan.root / rel).is_file()
+                and ref_exists(scan, res)
                 and not path_exists(scan.root / (rel + ".import"))):
             scan.add("warning", "missing-import", source, res,
                      "referenced asset has no .import file; its import "
