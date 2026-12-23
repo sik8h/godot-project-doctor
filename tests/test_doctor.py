@@ -334,6 +334,7 @@ class DoctorV02Test(unittest.TestCase):
         self.assertEqual(len(missing), 1)
         self.assertIn("scenes/gone.gd", missing[0].reference)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot create these names")
     def test_case_collision_and_windows_unsafe_names(self):
         files = {**BASE,
                  "art/Hero.png": "x", "art/hero.png": "x",
