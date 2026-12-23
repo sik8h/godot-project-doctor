@@ -15,16 +15,29 @@ inputs:
   args:
     description: >-
       Extra command-line arguments, for example
-      "--strict --baseline baseline.json"
+      "--strict --baseline baseline.json". Quote a value that contains
+      spaces; shell variables and globs are not expanded.
     required: false
     default: "--format github"
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@v7
       with:
         python-version: "3.x"
+    # Inputs are passed through env, never interpolated into the script,
+    # so a value cannot inject shell commands. args is split into words
+    # with shell quoting rules, but nothing in it is expanded or executed.
     - shell: bash
-      run: >-
-        python3 "${{ github.action_path }}/godot_project_doctor.py"
-        "${{ inputs.project }}" ${{ inputs.args }}
+      env:
+        GPD_PROJECT: ${{ inputs.project }}
+        GPD_ARGS: ${{ inputs.args }}
+        GPD_SCRIPT: ${{ github.action_path }}/godot_project_doctor.py
+      run: |
+        python -I -c '
+        import os, shlex, subprocess, sys
+        env = os.environ
+        sys.exit(subprocess.call(
+            [sys.executable, env["GPD_SCRIPT"], env["GPD_PROJECT"]]
+            + shlex.split(env["GPD_ARGS"])))
+        '

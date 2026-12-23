@@ -73,8 +73,10 @@ python3 godot_project_doctor.py . --json     # JSON 출력
 python3 godot_project_doctor.py . --format github  # GitHub Actions 주석
 python3 godot_project_doctor.py . --format sarif   # 코드 스캐닝용 SARIF
 python3 godot_project_doctor.py . --format html    # HTML 보고서
+python3 godot_project_doctor.py . --format markdown  # 작업 요약용 Markdown 표
+python3 godot_project_doctor.py . --format gitlab    # GitLab Code Quality 보고서
 python3 godot_project_doctor.py . --ignore undefined-group --exclude "tests/*"
-python3 godot_project_doctor.py . --write-baseline baseline.json  # 기존 문제 기록
+python3 godot_project_doctor.py . --write-baseline baseline.json  # 기존 문제 기록 (baseline이 아닌 기존 파일은 --force로만 덮어씀)
 python3 godot_project_doctor.py . --baseline baseline.json --strict  # 새 문제만 실패
 python3 godot_project_doctor.py . --orphans  # 닿지 않는 파일 보고 (선택)
 python3 godot_project_doctor.py . --max-file-size 50  # 50MB 넘는 파일 경고
@@ -123,7 +125,7 @@ pre-commit 훅으로도 쓸 수 있습니다.
 ## 개발
 
 ```bash
-python3 -m unittest discover -s tests   # 테스트 116개, 표준 라이브러리만
+python3 -m unittest discover -s tests   # 테스트 128개, 표준 라이브러리만
 python3 godot_project_doctor.py example-project
 ```
 
