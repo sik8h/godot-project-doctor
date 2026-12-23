@@ -82,12 +82,14 @@ pip install .
 godot-project-doctor path/to/your-godot-project --strict
 ```
 
-Options: `--format text|json|github|sarif|html` (`--json` is a shortcut;
+Options: `--format text|json|github|sarif|html|markdown|gitlab` (`--json` is a shortcut;
 `github` emits GitHub Actions annotations, `sarif` emits SARIF 2.1.0 for
-code-scanning upload), `--strict` (warnings fail), `--include-addons`,
+code-scanning upload, `markdown` a table for job summaries, `gitlab` a
+GitLab Code Quality report), `--strict` (warnings fail), `--include-addons`,
 `--ignore CODE` (repeatable), `--exclude GLOB` (repeatable),
 `--baseline FILE` / `--write-baseline FILE` (record known findings so
-only new ones fail; stale baseline entries are reported), `--orphans`
+only new ones fail; stale baseline entries are reported; an existing file
+that is not a baseline is only replaced with `--force`), `--orphans`
 (opt-in unreachable-file report), `--max-file-size MB`,
 `--duplicates`, `--node-paths`, `--all` (the three opt-ins),
 `--config FILE` (JSON; `doctor.json` in the project root is picked up
@@ -95,7 +97,7 @@ automatically, command line wins), `--quiet`, `--version`.
 
 Findings carry a 1-based line number where the check knows it (text `file:line`, GitHub annotation `line=`, SARIF `startLine`, JSON `line`, HTML `File:line`); file-level findings (orphans, filename hazards, cycles...) have none. Baseline keys stay (code, file, reference), so baselines written before line numbers existed keep matching, and moving code within a file does not resurrect baselined findings. Duplicate findings point at the second/later, redundant occurrence (every owner is named in the message). In SARIF output a finding without a line omits `region` instead of inventing line 1, and findings that share a (code, file, reference) key get distinct `partialFingerprints` via a `:N` occurrence suffix.
 
-Exit codes: `0` clean · `1` findings · `2` no `project.godot` found.
+Exit codes: `0` clean · `1` findings · `2` no `project.godot` found or usage error.
 
 Example output on a broken project:
 
@@ -154,7 +156,7 @@ Adopting it on a project with existing findings? Record them once with
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests   # 116 tests, stdlib only
+python3 -m unittest discover -s tests   # 128 tests, stdlib only
 python3 godot_project_doctor.py example-project
 ```
 

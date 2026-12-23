@@ -77,12 +77,14 @@ pip install .
 godot-project-doctor path/to/your-godot-project --strict
 ```
 
-オプション: `--format text|json|github|sarif|html`（`--json` は短縮形。
+オプション: `--format text|json|github|sarif|html|markdown|gitlab`（`--json` は短縮形。
 `github` は GitHub Actions の注釈、`sarif` はコードスキャニング用の
-SARIF 2.1.0）、`--strict`（警告でも失敗）、`--include-addons`、
+SARIF 2.1.0、`markdown` はジョブサマリー向けの表、`gitlab` は GitLab
+Code Quality レポート）、`--strict`（警告でも失敗）、`--include-addons`、
 `--ignore CODE`（繰り返し可）、`--exclude GLOB`（繰り返し可）、
 `--baseline FILE` / `--write-baseline FILE`（既知の検出を記録し、新規
-のみ失敗させる。古いベースライン項目は報告されます）、`--orphans`
+のみ失敗させる。古いベースライン項目は報告されます。
+ベースラインではない既存ファイルは `--force` を付けた場合だけ上書き）、`--orphans`
 （到達できないファイルの報告、任意）、`--max-file-size MB`、
 `--duplicates`、`--node-paths`、`--all`（任意検査すべて）、
 `--config FILE`（JSON。プロジェクトルートの `doctor.json` は自動で
@@ -106,9 +108,33 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: actions/setup-python@v5
-- run: python3 godot_project_doctor.py . --strict
+- uses: sik8h/godot-project-doctor@v1
+  with:
+    project: .
+    args: --strict --format github
 ```
+
+スクリプトを直接実行する場合:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: actions/setup-python@v5
+- run: python3 godot_project_doctor.py . --strict --format github
+```
+
+[pre-commit](https://pre-commit.com) フックとして使う場合:
+
+```yaml
+- repo: https://github.com/sik8h/godot-project-doctor
+  rev: v1.5.0
+  hooks:
+    - id: godot-project-doctor
+      args: [--strict]
+```
+
+既に検出がある既存プロジェクトへ導入するときは、一度
+`--write-baseline baseline.json` で記録してそのファイルをコミットし、CI では
+`--baseline baseline.json --strict` を使うと、新しい検出だけが失敗になります。
 
 ## 制限事項
 
@@ -124,7 +150,7 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 ## 開発
 
 ```bash
-python3 -m unittest discover -s tests   # テスト116件、標準ライブラリのみ
+python3 -m unittest discover -s tests   # テスト128件、標準ライブラリのみ
 python3 godot_project_doctor.py example-project
 ```
 

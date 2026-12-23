@@ -1,8 +1,15 @@
 """Tests for godot-project-doctor. Run: python3 -m unittest discover -s tests"""
 
+import contextlib
+import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -1628,6 +1635,171 @@ class DoctorLineNumbersTest(unittest.TestCase):
             doctor.write_baseline(out, findings)
             for entry in json.loads(out.read_text())["findings"]:
                 self.assertNotIn("line", entry)
+
+
+class UpgradeFixesTest(unittest.TestCase):
+    REPO = Path(__file__).resolve().parent.parent
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.root = make_project(self.tmp / "game", BASE)
+
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = doctor.main([str(self.root), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    # --write-baseline must not destroy other files
+
+    def test_write_baseline_refuses_foreign_file(self):
+        victims = {
+            "notes.txt": "my notes",
+            "package.json": '{"name": "game"}',
+            "other.json": '{"tool": "other-tool 1.0", "findings": []}',
+            "list.json": "[]",
+            "deep.json": "[" * 100000,
+        }
+        for name, content in victims.items():
+            with self.subTest(name=name):
+                victim = self.tmp / name
+                victim.write_text(content, encoding="utf-8")
+                code, _, err = self.run_main("--write-baseline", str(victim))
+                self.assertEqual(code, 2)
+                self.assertIn("--force", err)
+                self.assertEqual(victim.read_text(encoding="utf-8"), content)
+
+    def test_write_baseline_force_replaces_foreign_file(self):
+        victim = self.tmp / "notes.txt"
+        victim.write_text("my notes", encoding="utf-8")
+        code, _, _ = self.run_main("--write-baseline", str(victim), "--force")
+        self.assertEqual(code, 0)
+        self.assertEqual(doctor.load_baseline(victim), {})
+
+    def test_write_baseline_regenerates_own_and_empty_files(self):
+        target = self.tmp / "baseline.json"
+        target.write_text("", encoding="utf-8")
+        for _ in range(2):
+            self.assertEqual(
+                self.run_main("--write-baseline", str(target))[0], 0)
+        data = json.loads(target.read_text(encoding="utf-8"))
+        data["tool"] = "godot-project-doctor 1.0.0"
+        target.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(
+            self.run_main("--write-baseline", str(target))[0], 0)
+
+    def test_write_baseline_unwritable_target_is_reported(self):
+        code, _, err = self.run_main(
+            "--write-baseline", str(self.tmp / "missing" / "b.json"))
+        self.assertEqual(code, 2)
+        self.assertIn("cannot write baseline", err)
+
+    # config file accepts every output format
+
+    def test_config_accepts_every_format(self):
+        for fmt in doctor.OUTPUT_FORMATS:
+            with self.subTest(format=fmt):
+                (self.root / "doctor.json").write_text(
+                    json.dumps({"format": fmt}), encoding="utf-8")
+                self.assertEqual(self.run_main()[0], 0)
+        (self.root / "doctor.json").write_text(
+            '{"format": "yaml"}', encoding="utf-8")
+        self.assertEqual(self.run_main()[0], 2)
+
+    def test_readmes_list_every_format(self):
+        for readme in self.REPO.glob("README*.md"):
+            text = readme.read_text(encoding="utf-8")
+            for fmt in ("markdown", "gitlab"):
+                self.assertIn(fmt, text, readme.name)
+
+    def test_redirected_output_survives_legacy_code_page(self):
+        (self.root / "main.gd").write_text(
+            'var a = load("res://\uadf8\ub9bc.png")\n', encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", str(self.REPO / "godot_project_doctor.py"),
+             str(self.root)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("\uadf8\ub9bc.png", proc.stdout.decode("utf-8"))
+
+    # malformed input must not hang: each of these took minutes or more
+
+    def assert_scans_quickly(self, files):
+        make_project(self.root, files)
+        start = time.monotonic()
+        doctor.diagnose(self.root, node_paths=True, orphans=True)
+        self.assertLess(time.monotonic() - start, 20)
+
+    def test_malformed_scenes_scan_in_linear_time(self):
+        size = 1_000_000
+        units = ("[ext_resource ", "[sub_resource ", "groups=[",
+                 "_data={", "a", "[connection x\n", "[node a\n")
+        self.assert_scans_quickly({
+            f"bad{i}.tscn": "[gd_scene]\n" + unit * (size // len(unit))
+            for i, unit in enumerate(units)})
+        self.assert_scans_quickly({
+            "ws.tscn": "[node " + " " * size,
+            "conn.tscn": "[connection " + " " * size})
+
+    def test_malformed_code_scans_in_linear_time(self):
+        size = 1_000_000
+        self.assert_scans_quickly({
+            "bus.gd": "set_bus_name(" * (size // 13),
+            "tr.gd": 'tr("a") ' * (size // 8),
+            "blank.gdshader": "\n" * size,
+            "generic.cs": "GD.Load<" * (size // 8),
+            "project.godot": BASE["project.godot"] + "[input]\n"
+                             + "a={\n" * (size // 4)})
+
+    def test_last_closed_tag_before_truncation_is_still_checked(self):
+        make_project(self.root, {"cut.tscn": (
+            "[gd_scene format=3]\n"
+            '[ext_resource path="res://gone.png" id="1"]\n'
+            '[ext_resource path="res://cut')})
+        findings, _ = doctor.diagnose(self.root)
+        self.assertEqual(
+            [(f.reference, f.line) for f in findings
+             if f.code == "missing-ext-resource"], [("res://gone.png", 2)])
+
+    # action.yml
+
+    def action_script(self):
+        text = (self.REPO / "action.yml").read_text(encoding="utf-8")
+        return textwrap.dedent(text.split("run: |\n", 1)[1])
+
+    def test_action_does_not_interpolate_into_script(self):
+        self.assertNotIn("${{", self.action_script())
+
+    @unittest.skipIf(os.name == "nt", "bash on PATH may be WSL")
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_action_passes_inputs_as_plain_arguments(self):
+        # A stand-in script records the arguments it was given.
+        recorder = self.tmp / "record.py"
+        recorder.write_text(
+            "import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+            "sys.exit(1)\n", encoding="utf-8")
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        (bindir / "python").symlink_to(sys.executable)
+        marker = self.tmp / "pwned"
+        project = f'my "game"; touch {marker} #'
+        args = (f"--strict --exclude 'my addons/*' $(touch {marker}) "
+                f"; touch {marker}")
+        proc = subprocess.run(
+            ["bash", "-e", "-c", self.action_script()], cwd=self.tmp,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**os.environ, "GPD_SCRIPT": str(recorder),
+                 "GPD_PROJECT": project, "GPD_ARGS": args,
+                 "PATH": str(bindir) + os.pathsep + os.environ["PATH"]})
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        argv = json.loads(proc.stdout)
+        self.assertEqual(argv[:4],
+                         [project, "--strict", "--exclude", "my addons/*"])
+        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":

@@ -72,12 +72,13 @@ pip install .
 godot-project-doctor path/to/your-godot-project --strict
 ```
 
-选项：`--format text|json|github|sarif|html`（`--json` 为简写；`github`
-输出 GitHub Actions 注释，`sarif` 输出用于代码扫描上传的 SARIF 2.1.0）、
+选项：`--format text|json|github|sarif|html|markdown|gitlab`（`--json` 为简写；`github`
+输出 GitHub Actions 注释，`sarif` 输出用于代码扫描上传的 SARIF 2.1.0，
+`markdown` 输出适合作业摘要的表格，`gitlab` 输出 GitLab Code Quality 报告）、
 `--strict`（警告也视为失败）、`--include-addons`、`--ignore CODE`
 （可重复）、`--exclude GLOB`（可重复）、`--baseline FILE` /
 `--write-baseline FILE`（记录已知问题，只让新问题失败；过期的基线
-条目会被报告）、`--orphans`（可选的不可达文件报告）、
+条目会被报告；已有文件若不是基线，只有加 `--force` 才会覆盖）、`--orphans`（可选的不可达文件报告）、
 `--max-file-size MB`、`--duplicates`、`--node-paths`、`--all`
 （全部可选检查）、`--config FILE`（JSON；项目根目录的 `doctor.json`
 会自动读取，命令行优先）、`--quiet`、`--version`。
@@ -100,9 +101,32 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: actions/setup-python@v5
-- run: python3 godot_project_doctor.py . --strict
+- uses: sik8h/godot-project-doctor@v1
+  with:
+    project: .
+    args: --strict --format github
 ```
+
+或者直接运行脚本：
+
+```yaml
+- uses: actions/checkout@v4
+- uses: actions/setup-python@v5
+- run: python3 godot_project_doctor.py . --strict --format github
+```
+
+作为 [pre-commit](https://pre-commit.com) 钩子：
+
+```yaml
+- repo: https://github.com/sik8h/godot-project-doctor
+  rev: v1.5.0
+  hooks:
+    - id: godot-project-doctor
+      args: [--strict]
+```
+
+要在已有问题的项目上采用？先用 `--write-baseline baseline.json` 记录一次并提交该文件，
+再在 CI 中使用 `--baseline baseline.json --strict`，这样只有新问题才会失败。
 
 ## 限制
 
@@ -118,7 +142,7 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 ## 开发
 
 ```bash
-python3 -m unittest discover -s tests   # 116 个测试，仅用标准库
+python3 -m unittest discover -s tests   # 128 个测试，仅用标准库
 python3 godot_project_doctor.py example-project
 ```
 

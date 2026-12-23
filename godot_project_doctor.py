@@ -62,10 +62,14 @@ Adoption in existing projects / CI:
   --format github   GitHub Actions workflow-command annotations
   --format sarif    SARIF 2.1.0 for code-scanning upload
   --format html     standalone HTML report
+  --format markdown Markdown table (job summaries, PR comments)
+  --format gitlab   GitLab Code Quality JSON report
   --ignore CODE     suppress a finding code (repeatable, comma lists ok)
   --exclude GLOB    suppress findings in matching files (repeatable)
   --baseline FILE   suppress findings recorded in a baseline JSON file
   --write-baseline FILE  record current findings as the baseline, exit 0
+                    (an existing file is only replaced when it is an
+                    earlier baseline, unless --force is given)
   --orphans         also warn about files unreachable from the main
                     scene, autoloads, settings and references (opt-in;
                     dynamically loaded files will show up here)
@@ -97,7 +101,9 @@ import json
 import os
 import re
 import sys
+from bisect import bisect_left
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 __version__ = "1.6.0"
@@ -105,7 +111,7 @@ __version__ = "1.6.0"
 SKIP_DIRS = {".godot", ".git", "__pycache__"}
 RES_RE = re.compile(r'res://[^"\'\s\)\]]+')
 EXT_RESOURCE_RE = re.compile(r"\[ext_resource\b[^\]]*\]")
-ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+ATTR_RE = re.compile(r'\b(\w+)="([^"]*)"')
 HEADER_UID_RE = re.compile(r'\[(?:gd_scene|gd_resource)\b[^\]]*\buid="(?P<uid>uid://[^"]+)"')
 # The (?!\s*\+) guards skip string concatenation: preload("res://a/" + x)
 # is a runtime-built path, not a literal reference.
@@ -178,10 +184,10 @@ SUB_RESOURCE_RE = re.compile(r"\[sub_resource\b[^\]]*\]")
 EXT_REF_RE = re.compile(r'\bExtResource\(\s*"([^"]+)"\s*\)')
 SUB_REF_RE = re.compile(r'\bSubResource\(\s*"([^"]+)"\s*\)')
 NODE_GROUPS_RE = re.compile(r"\bgroups=\[([^\]]*)\]")
-SHADER_INCLUDE_RE = re.compile(r'^\s*#include\s+"([^"]+)"', re.MULTILINE)
+SHADER_INCLUDE_RE = re.compile(r'^[^\S\n]*#include\s+"([^"]+)"', re.MULTILINE)
 CS_LOAD_RE = re.compile(
-    r"\b(?:GD\.Load(?:<[^>]+>)?|ResourceLoader\.(?:Load|LoadThreadedRequest)"
-    r"(?:<[^>]+>)?)"
+    r"\b(?:GD\.Load(?:<[^>]{1,500}>)?|ResourceLoader\.(?:Load|LoadThreadedRequest)"
+    r"(?:<[^>]{1,500}>)?)"
     r'\s*\(\s*"([^"]+)"(?!\s*\+)')
 GROUP_DEF_RE = re.compile(
     r"\badd_to_group\s*\(\s*([\"'])([^\"']+)\1(?!\s*\+)")
@@ -197,9 +203,9 @@ LOCALE_HEADER_RE = re.compile(r"[a-z]{2,3}(?:[_-][A-Za-z]{2,})?")
 BUS_REF_RE = re.compile(
     r"\bget_bus_index\s*\(\s*([\"'])([^\"']+)\1(?!\s*\+)")
 BUS_DEF_RE = re.compile(
-    r"\bset_bus_name\s*\([^,]+,\s*([\"'])([^\"']+)\1(?!\s*\+)")
+    r"\bset_bus_name\s*\([^,]{1,500},\s*([\"'])([^\"']+)\1(?!\s*\+)")
 BUS_DEF_DYNAMIC_RE = re.compile(
-    r"\bset_bus_name\s*\([^,]+,\s*(?![\"'])[A-Za-z_]")
+    r"\bset_bus_name\s*\([^,]{1,500},\s*(?![\"'])[A-Za-z_]")
 BUS_GUARD_RE = re.compile(r"^\s*\)\s*(?:>=|<=|!=|==|<|>)\s*-?\d")
 BUS_LAYOUT_NAME_RE = re.compile(r'^bus/\d+/name\s*=\s*&?"([^"]+)"', re.MULTILINE)
 BUS_PROPERTY_RE = re.compile(r'^bus\s*=\s*&"([^"]+)"', re.MULTILINE)
@@ -224,8 +230,8 @@ BUILTIN_SIGNALS = {
 RES_LITERAL_RE = re.compile(r"res://[^\"'\s)\]]+")
 IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 FUNC_DEF_RE = re.compile(r"^\s*(?:static\s+)?func\s+([A-Za-z_]\w*)")
-CONNECTION_RE = re.compile(r"^\[connection\s+([^\]]+)\]", re.MULTILINE)
-NODE_SECTION_RE = re.compile(r"^\[node\s+([^\]]+)\]", re.MULTILINE)
+CONNECTION_RE = re.compile(r"^\[connection\s([^\]]+)\]", re.MULTILINE)
+NODE_SECTION_RE = re.compile(r"^\[node\s([^\]]+)\]", re.MULTILINE)
 SCRIPT_ASSIGN_RE = re.compile(r'^script\s*=\s*ExtResource\("([^"]+)"\)',
                               re.MULTILINE)
 ANIM_LIBRARY_DATA_RE = re.compile(r"_data\s*=\s*\{([^}]*)\}", re.DOTALL)
@@ -261,6 +267,7 @@ NODE_REF_RE = re.compile(
     r"|\$\"([^\"]+)\""
     r"|\$([A-Za-z_]\w*(?:/[A-Za-z_]\w*)*)"
     r"|(?:(?<![\w.])|self\.)get_node\s*\(\s*([\"'])([^\"']+)\4(?!\s*\+)")
+INPUT_ACTION_RE = re.compile(r"^(\w+)=\{(.*?)^\}", re.MULTILINE | re.DOTALL)
 UNIQUE_NAME_RE = re.compile(r"^unique_name_in_owner\s*=\s*true", re.MULTILINE)
 BUILTIN_METHODS = {
     "queue_free", "show", "hide", "play", "stop", "pause", "grab_focus",
@@ -410,9 +417,25 @@ def case_mismatch(root: Path, res: str) -> str | None:
     return "/".join(actual_parts)
 
 
+@lru_cache(maxsize=4)
+def _newline_offsets(text: str) -> list[int]:
+    return [match.start() for match in re.finditer("\n", text)]
+
+
 def line_of(text: str, pos: int) -> int:
     """1-based line number of offset `pos` in `text`."""
-    return text.count("\n", 0, pos) + 1
+    return bisect_left(_newline_offsets(text), pos) + 1
+
+
+def iter_closed(pattern: re.Pattern[str], text: str, closer: str):
+    """pattern.finditer(text), without looking past the last `closer`.
+
+    For patterns of the form OPEN [^X]* X. When an opener has no closer
+    after it, every later opener rescans the rest of the file before it
+    fails, so a truncated or hostile file takes quadratic time (hours
+    for a few MB). No match can end after the last closer, so stopping
+    there finds the same matches in one pass."""
+    return pattern.finditer(text, 0, text.rfind(closer) + len(closer))
 
 
 def find_line_in_value(text: str, start_line: int | None,
@@ -611,9 +634,8 @@ def check_project_godot(scan: Scan) -> None:
             raw for raw in input_section.group(1).splitlines()
             if not raw.strip().startswith(";"))
         key_owners: dict[str, list[str]] = {}
-        for action, body in re.findall(
-                r"^(\w+)=\{(.*?)^\}", section_text,
-                re.MULTILINE | re.DOTALL):
+        for binding in iter_closed(INPUT_ACTION_RE, section_text, "\n}"):
+            action, body = binding.groups()
             if action.startswith("ui_"):
                 continue
             for code in re.findall(
@@ -686,20 +708,27 @@ def strip_gd_comment(line: str) -> str:
     return line
 
 
-def inside_string(code: str, pos: int) -> bool:
-    """True if pos sits inside a string literal on this line, e.g. a test
-    asserting source.contains("Input.is_action_pressed(\"jump\")")."""
+@lru_cache(maxsize=4)
+def _string_spans(code: str) -> bytes:
+    """One byte per offset 0..len(code): 1 where that offset sits inside
+    a string literal. Computed once per line, not once per match."""
+    spans = bytearray(len(code) + 1)
     quote = ""
-    i = 0
-    while i < pos:
-        ch = code[i]
+    for i, ch in enumerate(code):
         if quote:
+            spans[i] = 1
             if ch == quote and code[i - 1] != "\\":
                 quote = ""
         elif ch in "\"'":
             quote = ch
-        i += 1
-    return bool(quote)
+    spans[len(code)] = bool(quote)
+    return bytes(spans)
+
+
+def inside_string(code: str, pos: int) -> bool:
+    """True if pos sits inside a string literal on this line, e.g. a test
+    asserting source.contains("Input.is_action_pressed(\"jump\")")."""
+    return bool(_string_spans(code)[pos])
 
 
 def find_gdignored(root: Path) -> tuple[str, ...]:
@@ -865,7 +894,7 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
     ext_ids: list[str] = []
     ext_id_lines: dict[str, list[int]] = {}
     ext_paths: dict[str, str] = {}
-    for match in EXT_RESOURCE_RE.finditer(text):
+    for match in iter_closed(EXT_RESOURCE_RE, text, "]"):
         lineno = line_of(text, match.start())
         attrs = dict(ATTR_RE.findall(match.group(0)))
         if attrs.get("id"):
@@ -901,12 +930,13 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
         elif uid:
             check_uid_reference(scan, rel, uid, line=lineno)
 
-    for ext_id in sorted({i for i in ext_ids if ext_ids.count(i) > 1}):
+    for ext_id in sorted(i for i, lines in ext_id_lines.items()
+                         if len(lines) > 1):
         scan.add("error", "duplicate-ext-resource-id", rel, ext_id,
                  "ext_resource id is defined more than once in this file",
                  line=ext_id_lines[ext_id][1])
     sub_ids = {dict(ATTR_RE.findall(m.group(0))).get("id", "")
-               for m in SUB_RESOURCE_RE.finditer(text)}
+               for m in iter_closed(SUB_RESOURCE_RE, text, "]")}
     for ref_re, known, code, label in (
             (EXT_REF_RE, set(ext_ids), "undefined-ext-resource-id",
              "ExtResource"),
@@ -924,8 +954,8 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
                          "ext_resource" if label == "ExtResource"
                          else "sub_resource"),
                      line=first_line[ref])
-    for groups in NODE_GROUPS_RE.findall(text):
-        scan.group_defs.update(re.findall(r'"([^"]+)"', groups))
+    for groups in iter_closed(NODE_GROUPS_RE, text, "]"):
+        scan.group_defs.update(re.findall(r'"([^"]+)"', groups.group(1)))
     scan.bus_defs.update(BUS_LAYOUT_NAME_RE.findall(text))
     if scan.orphans:
         for literal in RES_LITERAL_RE.findall(text):
@@ -934,8 +964,8 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
     for bus_match in BUS_PROPERTY_RE.finditer(text):
         scan.bus_refs.append(
             (rel, bus_match.group(1), line_of(text, bus_match.start())))
-    for data in ANIM_LIBRARY_DATA_RE.findall(text):
-        scan.animation_names.update(ANIM_KEY_RE.findall(data))
+    for data in iter_closed(ANIM_LIBRARY_DATA_RE, text, "}"):
+        scan.animation_names.update(ANIM_KEY_RE.findall(data.group(1)))
     if "SpriteFrames" in text:
         scan.animation_names.update(SPRITE_FRAME_NAME_RE.findall(text))
     node_scripts: dict[str, str] = {}
@@ -980,7 +1010,7 @@ def check_scene_file(scan: Scan, rel: str, text: str) -> None:
     if node_paths:
         scan.scene_nodes[rel] = node_paths
         scan.scene_instances[rel] = instance_paths
-    for match in CONNECTION_RE.finditer(text):
+    for match in iter_closed(CONNECTION_RE, text, "]"):
         attrs = dict(ATTR_RE.findall(match.group(1)))
         scan.connections.append((
             rel, attrs.get("signal", ""), attrs.get("from", "."),
@@ -1865,6 +1895,35 @@ def load_baseline(path: Path) -> dict[tuple[str, str, str], int]:
     return counts
 
 
+def is_own_baseline(path: Path) -> bool:
+    """True for a baseline this tool wrote (any version)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (isinstance(data, dict)
+            and str(data.get("tool", "")).split(" ")[0]
+            == "godot-project-doctor"
+            and isinstance(data.get("findings"), list))
+
+
+def baseline_overwrite_problem(path: Path) -> str | None:
+    """Why --write-baseline must not replace `path`, or None.
+
+    A new path, an empty file, a device such as /dev/stdout and an
+    earlier baseline are fine; anything else is somebody's file."""
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return None
+    except OSError:
+        return None  # the write itself reports the problem
+    if is_own_baseline(path):
+        return None
+    return (f"refusing to overwrite {path}: it is not a baseline written "
+            "by godot-project-doctor; choose another path, or pass "
+            "--force to replace it")
+
+
 def write_baseline(path: Path, findings: list[Finding]) -> None:
     counts: dict[tuple[str, str, str], int] = {}
     for f in findings:
@@ -2025,6 +2084,8 @@ def sarif_report(findings: list[Finding]) -> dict:
     }
 
 
+OUTPUT_FORMATS = ("text", "json", "github", "sarif", "html", "markdown",
+                  "gitlab")
 CONFIG_KEYS = {"format", "strict", "include_addons", "ignore", "exclude",
                "baseline", "orphans", "duplicates", "node_paths",
                "max_file_size"}
@@ -2128,7 +2189,20 @@ tr.warning td:first-child {{ color: #9a6a00; font-weight: bold; }}
 </html>"""
 
 
+def _use_utf8_output() -> None:
+    """Redirected output on Windows uses the ANSI code page, where
+    printing a non-ASCII path or message can crash."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _use_utf8_output()
     parser = argparse.ArgumentParser(
         prog="godot-project-doctor",
         description="Catch broken res:// references, stale UIDs, undefined "
@@ -2139,8 +2213,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true",
                         help="emit findings as JSON (same as --format json)")
     parser.add_argument("--format",
-                        choices=("text", "json", "github", "sarif", "html",
-                                 "markdown", "gitlab"),
+                        choices=OUTPUT_FORMATS,
                         default=None,
                         help="output format (default: text; github = "
                              "GitHub Actions annotations)")
@@ -2158,6 +2231,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write-baseline", metavar="FILE",
                         help="write current findings to this baseline "
                              "JSON file and exit 0")
+    parser.add_argument("--force", action="store_true",
+                        help="let --write-baseline replace an existing "
+                             "file that is not a baseline of this tool")
     parser.add_argument("--strict", action="store_true",
                         help="treat warnings as failures (exit 1)")
     parser.add_argument("--include-addons", action="store_true",
@@ -2208,8 +2284,7 @@ def main(argv: list[str] | None = None) -> int:
     args.duplicates = args.duplicates or bool(config.get("duplicates"))
     args.node_paths = args.node_paths or bool(config.get("node_paths"))
     if args.format is None and config.get("format"):
-        if config["format"] not in ("text", "json", "github",
-                                        "sarif", "html"):
+        if config["format"] not in OUTPUT_FORMATS:
             print(f"error: bad format in config: {config['format']}",
                   file=sys.stderr)
             return 2
@@ -2227,6 +2302,12 @@ def main(argv: list[str] | None = None) -> int:
         code.strip() for chunk in args.ignore
         for code in chunk.split(",") if code.strip())
     if args.write_baseline:
+        baseline_path = Path(args.write_baseline)
+        problem = (None if args.force
+                   else baseline_overwrite_problem(baseline_path))
+        if problem:
+            print(f"error: {problem}", file=sys.stderr)
+            return 2
         findings, _ = diagnose(root, include_addons=args.include_addons,
                                ignore_codes=ignore_codes,
                                exclude_patterns=tuple(args.exclude),
@@ -2234,7 +2315,12 @@ def main(argv: list[str] | None = None) -> int:
                                max_file_size_mb=args.max_file_size,
                                duplicates=args.duplicates,
                                node_paths=args.node_paths)
-        write_baseline(Path(args.write_baseline), findings)
+        try:
+            write_baseline(baseline_path, findings)
+        except OSError as exc:
+            print(f"error: cannot write baseline {baseline_path}: {exc}",
+                  file=sys.stderr)
+            return 2
         print(f"wrote {len(findings)} findings to baseline "
               f"{args.write_baseline}")
         return 0

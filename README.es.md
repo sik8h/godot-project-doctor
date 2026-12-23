@@ -76,13 +76,15 @@ pip install .
 godot-project-doctor path/to/your-godot-project --strict
 ```
 
-Opciones: `--format text|json|github|sarif|html` (`--json` es un atajo;
+Opciones: `--format text|json|github|sarif|html|markdown|gitlab` (`--json` es un atajo;
 `github` emite anotaciones de GitHub Actions, `sarif` emite SARIF 2.1.0
-para subir a code scanning), `--strict` (las advertencias hacen fallar),
+para subir a code scanning, `markdown` una tabla para resúmenes de
+trabajos y `gitlab` un informe de GitLab Code Quality), `--strict` (las advertencias hacen fallar),
 `--include-addons`, `--ignore CODE` (repetible), `--exclude GLOB`
 (repetible), `--baseline FILE` / `--write-baseline FILE` (registra los
 hallazgos conocidos para que solo fallen los nuevos; las entradas de
-baseline obsoletas se informan), `--orphans` (informe opcional de
+baseline obsoletas se informan; un archivo existente que no sea un
+baseline solo se reemplaza con `--force`), `--orphans` (informe opcional de
 archivos inalcanzables), `--max-file-size MB`, `--duplicates`,
 `--node-paths`, `--all` (las tres opcionales), `--config FILE`
 (JSON; `doctor.json` en la raíz del proyecto se lee solo y la línea
@@ -107,9 +109,33 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: actions/setup-python@v5
-- run: python3 godot_project_doctor.py . --strict
+- uses: sik8h/godot-project-doctor@v1
+  with:
+    project: .
+    args: --strict --format github
 ```
+
+O ejecuta el script directamente:
+
+```yaml
+- uses: actions/checkout@v4
+- uses: actions/setup-python@v5
+- run: python3 godot_project_doctor.py . --strict --format github
+```
+
+Como hook de [pre-commit](https://pre-commit.com):
+
+```yaml
+- repo: https://github.com/sik8h/godot-project-doctor
+  rev: v1.5.0
+  hooks:
+    - id: godot-project-doctor
+      args: [--strict]
+```
+
+¿Lo adoptas en un proyecto con hallazgos previos? Regístralos una vez con
+`--write-baseline baseline.json`, confirma ese archivo y ejecuta la CI con
+`--baseline baseline.json --strict` para que solo fallen los nuevos.
 
 ## Limitaciones
 
@@ -129,7 +155,7 @@ scanned 12 scenes, 3 resources, 20 scripts, 2 C# scripts, 3 shaders, 40 imports,
 ## Desarrollo
 
 ```bash
-python3 -m unittest discover -s tests   # 116 pruebas, solo biblioteca estándar
+python3 -m unittest discover -s tests   # 128 pruebas, solo biblioteca estándar
 python3 godot_project_doctor.py example-project
 ```
 

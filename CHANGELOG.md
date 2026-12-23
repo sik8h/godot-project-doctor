@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- Security: the GitHub Action passes its inputs through environment
+  variables instead of pasting them into the shell script, so a crafted
+  `project` or `args` value can no longer run commands. `args` still
+  honours shell quoting, but variables, globs and command
+  substitutions in it are no longer expanded
+- `--write-baseline` refuses to replace an existing file that is not an
+  earlier baseline of this tool (exit 2, file untouched); pass the new
+  `--force` flag to replace it anyway. Regenerating a baseline works as
+  before
+- Malformed scenes, scripts, shaders and project settings (unclosed
+  tags, huge single-line values) no longer make the scan take minutes
+  to hours; a few checks now run in linear time
+- `format` in the config file accepts `markdown` and `gitlab`, like the
+  command line, and all READMEs document the two formats
+- Output is always UTF-8, so redirecting it on Windows no longer
+  crashes on characters outside the system code page
+- The Action uses `actions/setup-python@v7` (needs runner 2.327.1 or
+  newer on self-hosted runners)
+- Tests run in CI on Linux and Windows, Python 3.9 and 3.13
+
 ## 1.6.0 — 2026-12-21
 
 - Line numbers end to end: findings now carry a 1-based `line` where
